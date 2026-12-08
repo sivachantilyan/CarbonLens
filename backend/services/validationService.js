@@ -196,6 +196,10 @@ function buildComparisonMetrics(aggBaseline, aggOptimized) {
     };
 }
 
+function isInternalControlledUrl(targetUrl) {
+    return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/controlled-site\//i.test(String(targetUrl || '').trim());
+}
+
 async function executeSingleControlledScan(targetUrl, version, runIndex, scanOptions, userId = null, persistToAnalysisTable = false) {
     const startedAt = new Date().toISOString();
     const scrape = await analyzeUrlPerformanceOnly(targetUrl, scanOptions);
@@ -203,8 +207,9 @@ async function executeSingleControlledScan(targetUrl, version, runIndex, scanOpt
     const speed = scrape.speedMetrics;
     const norm = await normalizeAnalysisData(targetUrl, net, speed, { isGreenHost: false });
 
+    // Never pollute public user analysis history with internal controlled-site validation captures.
     let analysisId = null;
-    if (persistToAnalysisTable && userId) {
+    if (persistToAnalysisTable && userId && !isInternalControlledUrl(targetUrl)) {
         try {
             const receipt = await saveAnalysisResult(userId, targetUrl, {
                 pageWeightMB: norm.pageWeightMB,

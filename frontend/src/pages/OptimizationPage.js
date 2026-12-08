@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   API_BASE_URL,
@@ -8,6 +8,10 @@ import {
 } from "../services/v2Service";
 import { getApiErrorMessage } from "../utils/apiError";
 import { useViewMode } from "../context/ViewModeContext";
+import {
+  findMatchingOptimizationRun,
+  useActiveScan,
+} from "../context/ActiveScanContext";
 
 function formatKB(bytes) {
   if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) {
@@ -38,6 +42,11 @@ function withPreviewToken(url, previewToken) {
 
 export default function OptimizationPage() {
   const { isSimple } = useViewMode();
+  const {
+    activeScan,
+    activeOptimizationRunId,
+    setActiveOptimizationRunId,
+  } = useActiveScan();
   const [selectedZipFile, setSelectedZipFile] = useState(null);
   const [dragOver, setDragOver] = useState(false);
   const [uploadingZip, setUploadingZip] = useState(false);
@@ -47,10 +56,50 @@ export default function OptimizationPage() {
   const [runs, setRuns] = useState([]);
   const [activeRun, setActiveRun] = useState(null);
   const [runOriginLabel, setRunOriginLabel] = useState("");
+  const prevScanIdRef = useRef(activeScan?.id || null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
+
+  const resolveRunForContext = useCallback(
+    (runsData, scan, preferredRunId) => {
+      if (!Array.isArray(runsData) || runsData.length === 0) {
+        setActiveRun(null);
+        setRunOriginLabel("");
+        return;
+      }
+
+      if (preferredRunId) {
+        const preferred = runsData.find(
+          (r) => String(r.id) === String(preferredRunId)
+        );
+        if (preferred) {
+          setActiveRun(preferred);
+          setRunOriginLabel(`Saved ZIP Run #${preferred.id}`);
+          return;
+        }
+      }
+
+      if (scan) {
+        const matched = findMatchingOptimizationRun(runsData, scan);
+        if (matched) {
+          setActiveRun(matched);
+          setRunOriginLabel(`Matched ZIP Run #${matched.id}`);
+          setActiveOptimizationRunId(matched.id);
+          return;
+        }
+        // Do not silently render an unrelated .zip under the active website's banner
+        setActiveRun(null);
+        setRunOriginLabel("");
+        return;
+      }
+
+      setActiveRun(runsData[0]);
+      setRunOriginLabel(`Saved ZIP Run #${runsData[0].id}`);
+    },
+    [setActiveOptimizationRunId]
+  );
 
   const loadData = async (preserveActive = false) => {
     setLoading(true);
@@ -58,9 +107,8 @@ export default function OptimizationPage() {
     try {
       const runsData = await getOptimizationRuns(15);
       setRuns(runsData);
-      if (!preserveActive && runsData.length > 0) {
-        setActiveRun(runsData[0]);
-        setRunOriginLabel(`Saved ZIP Run #${runsData[0].id}`);
+      if (!preserveActive) {
+        resolveRunForContext(runsData, activeScan, activeOptimizationRunId);
       }
     } catch (err) {
       setError(
@@ -75,6 +123,16 @@ export default function OptimizationPage() {
     loadData(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    const currentScanId = activeScan?.id || null;
+    if (prevScanIdRef.current !== currentScanId) {
+      prevScanIdRef.current = currentScanId;
+      if (!loading) {
+        resolveRunForContext(runs, activeScan, activeOptimizationRunId);
+      }
+    }
+  }, [activeScan, activeOptimizationRunId, runs, loading, resolveRunForContext]);
 
   const handleZipFileSelect = (file) => {
     setError("");
@@ -101,10 +159,16 @@ export default function OptimizationPage() {
     setSuccessMsg("");
     setUploadingZip(true);
     try {
-      const res = await uploadOptimizationZip(selectedZipFile);
+      const res = await uploadOptimizationZip(selectedZipFile, {
+        analysisId: activeScan?.id,
+        targetUrl: activeScan?.url,
+      });
       const run = res.run;
       setActiveRun(run);
       setRunOriginLabel(`ZIP Upload #${run?.id || "New"} (${selectedZipFile.name})`);
+      if (run?.id) {
+        setActiveOptimizationRunId(run.id);
+      }
       if (res.persisted === false) {
         setError(
           `ZIP optimization completed, but database persistence failed: ${
@@ -190,6 +254,19 @@ export default function OptimizationPage() {
           All outputs are isolated per-user and per-run under <code>backend/storage/optimizations/</code> while keeping
           originals strictly immutable.
         </div>
+        {activeScan && (
+          <div className="p-2.5 rounded-none bg-[#0B2118] border-2 border-[#1E4A36] text-xs text-[#FAF8F3]/85 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong className="text-[#6EE7B7]">ACTIVE WEBSITE CONTEXT:</strong>{" "}
+              <span className="font-mono">{activeScan.url || `Scan #${activeScan.id}`}</span> (Scan #{activeScan.id})
+            </span>
+            {activeRun?.id && (
+              <span className="font-metric text-[#6EE7B7]">
+                Linked Run #{activeRun.id} ({activeRun.siteName || "website.zip"})
+              </span>
+            )}
+          </div>
+        )}
       </header>
 
       {error && (
@@ -509,6 +586,20 @@ export default function OptimizationPage() {
           )}
         </section>
 
+      {!loading && activeScan && !activeRun && (
+        <section className="bg-[#FAF8F3] text-[#102B20] border-2 border-[#102B20] rounded-none p-5 space-y-2">
+          <p className="text-xs font-bold tracking-[0.12em] uppercase text-[#1E4A36]">
+            Active Website · #{activeScan.id}
+          </p>
+          <p className="text-sm text-[#102B20]">
+            No <code>.zip</code> bundle uploaded yet for{" "}
+            <strong className="font-mono break-all">{activeScan.url || `Scan #${activeScan.id}`}</strong>.
+            Upload its static build <code>.zip</code> above to optimize &amp; preview it, or select a saved{" "}
+            <code>.zip</code> project below.
+          </p>
+        </section>
+      )}
+
       {activeRun && (
         <section className="bg-[#FAF8F3] text-[#102B20] border-2 border-[#102B20] rounded-none p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b-2 border-[#102B20]">
@@ -664,35 +755,49 @@ export default function OptimizationPage() {
                 </tr>
               </thead>
               <tbody className="divide-y-2 divide-[#102B20]">
-                {runs.map((run) => (
-                  <tr key={run.id} className="bg-[#FAF8F3]">
-                    <td className="py-2 px-3 font-metric tabular-nums font-semibold text-[#102B20]">
-                      #{run.id}
-                    </td>
-                    <td className="py-2 px-3 text-xs font-metric text-[#102B20]">{run.status}</td>
-                    <td className="py-2 px-3 font-metric tabular-nums text-right text-[#102B20]">
-                      {formatKB(run.summary?.originalTotalBytes)}
-                    </td>
-                    <td className="py-2 px-3 font-metric tabular-nums text-right text-[#102B20]">
-                      {formatKB(run.summary?.optimizedTotalBytes)}
-                    </td>
-                    <td className="py-2 px-3 font-metric tabular-nums text-right font-semibold text-[#1E4A36]">
-                      {formatPct(run.summary?.totalReductionPct)}
-                    </td>
-                    <td className="py-2 px-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveRun(run);
-                          setRunOriginLabel(`Saved ZIP Run #${run.id}`);
-                        }}
-                        className="text-[#102B20] font-semibold underline"
-                      >
-                        Inspect
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {runs.map((run) => {
+                  const isCurrentRun = activeRun && String(activeRun.id) === String(run.id);
+                  return (
+                    <tr
+                      key={run.id}
+                      className={isCurrentRun ? "bg-[#F2EFE7]" : "bg-[#FAF8F3]"}
+                    >
+                      <td className="py-2 px-3 font-metric tabular-nums font-semibold text-[#102B20]">
+                        #{run.id}
+                        {run.siteName ? (
+                          <span className="ml-2 font-sans font-normal text-xs text-[#102B20]/75">
+                            · {run.siteName}
+                          </span>
+                        ) : null}
+                      </td>
+                      <td className="py-2 px-3 text-xs font-metric text-[#102B20]">{run.status}</td>
+                      <td className="py-2 px-3 font-metric tabular-nums text-right text-[#102B20]">
+                        {formatKB(run.summary?.originalTotalBytes)}
+                      </td>
+                      <td className="py-2 px-3 font-metric tabular-nums text-right text-[#102B20]">
+                        {formatKB(run.summary?.optimizedTotalBytes)}
+                      </td>
+                      <td className="py-2 px-3 font-metric tabular-nums text-right font-semibold text-[#1E4A36]">
+                        {formatPct(run.summary?.totalReductionPct)}
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveRun(run);
+                            setRunOriginLabel(`Saved ZIP Run #${run.id}`);
+                            if (run.id) {
+                              setActiveOptimizationRunId(run.id);
+                            }
+                          }}
+                          className="text-[#102B20] font-semibold underline"
+                        >
+                          {isCurrentRun ? "Inspecting" : "Inspect"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

@@ -360,13 +360,29 @@ async function handleZipUploadSubmission(req, res) {
 
     const userId = req.user.id;
     const originalFilename = String(req.file.originalname || 'website.zip').slice(0, 150);
+    const rawAnalysisId = req.body?.analysisId;
+    const parsedLinkedAnalysisId =
+        rawAnalysisId !== undefined && rawAnalysisId !== null && rawAnalysisId !== ''
+            ? Number(rawAnalysisId)
+            : null;
+    const linkedAnalysisId =
+        Number.isInteger(parsedLinkedAnalysisId) && parsedLinkedAnalysisId > 0
+            ? parsedLinkedAnalysisId
+            : null;
+    const rawTargetUrl = typeof req.body?.targetUrl === 'string' ? req.body.targetUrl.trim().slice(0, 512) : '';
+    const linkedTargetUrl = /^https?:\/\//i.test(rawTargetUrl) ? rawTargetUrl : null;
 
     let runId = null;
     let persistenceError = null;
     try {
         runId = await createPendingOptimizationRun(
             userId,
-            { sourceType: 'zip_upload', originalFilename },
+            {
+                sourceType: 'zip_upload',
+                originalFilename,
+                ...(linkedAnalysisId ? { analysisId: linkedAnalysisId } : {}),
+                ...(linkedTargetUrl ? { targetUrl: linkedTargetUrl } : {}),
+            },
             originalFilename
         );
     } catch (dbErr) {
@@ -419,9 +435,17 @@ async function handleZipUploadSubmission(req, res) {
             };
         }
 
+        result.selectedOperations = {
+            ...(result.selectedOperations || {}),
+            ...(linkedAnalysisId ? { analysisId: linkedAnalysisId } : {}),
+            ...(linkedTargetUrl ? { targetUrl: linkedTargetUrl } : {}),
+        };
+
         result.summary = {
             ...result.summary,
             sourceType: 'zip_upload',
+            ...(linkedAnalysisId ? { analysisId: linkedAnalysisId } : {}),
+            ...(linkedTargetUrl ? { targetUrl: linkedTargetUrl } : {}),
             originalServePath: result.originalServePath,
             optimizedServePath: result.optimizedServePath,
             browserTelemetry,

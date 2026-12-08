@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   exportValidationExperiment,
   getOptimizationRuns,
@@ -9,6 +9,10 @@ import {
 } from "../services/v2Service";
 import { getApiErrorMessage } from "../utils/apiError";
 import { useViewMode } from "../context/ViewModeContext";
+import {
+  findMatchingOptimizationRun,
+  useActiveScan,
+} from "../context/ActiveScanContext";
 import { describeValidationProof } from "../utils/plainEnglishHelpers";
 
 function formatNumber(val, decimals = 2) {
@@ -33,6 +37,11 @@ function formatDeltaPct(value, isHigherBetter = false) {
 
 export default function ValidationPage() {
   const { isSimple } = useViewMode();
+  const {
+    activeScan,
+    activeOptimizationRunId,
+    setActiveOptimizationRunId,
+  } = useActiveScan();
   const [searchParams] = useSearchParams();
   const initialRunId =
     searchParams.get("optimizationRunId") || searchParams.get("runId") || "";
@@ -52,6 +61,22 @@ export default function ValidationPage() {
   const [error, setError] = useState("");
   const [warning, setWarning] = useState("");
 
+  const loadMatchingExperimentForRun = async (runIdVal, expList) => {
+    if (!runIdVal) {
+      setActiveExperiment(null);
+      return;
+    }
+    const matchingExp = (expList || []).find(
+      (exp) => String(exp.optimizationRunId) === String(runIdVal)
+    );
+    if (!matchingExp) {
+      setActiveExperiment(null);
+      return;
+    }
+    const detail = await getValidationExperimentById(matchingExp.id);
+    setActiveExperiment(detail || matchingExp);
+  };
+
   const loadInitial = async () => {
     setLoading(true);
     setError("");
@@ -63,12 +88,38 @@ export default function ValidationPage() {
       const eligibleRuns = runsList.filter((r) => r?.status !== "FAILED");
       setRuns(eligibleRuns);
       setExperiments(expList);
-      if (eligibleRuns.length > 0 && !optimizationRunId) {
-        setOptimizationRunId(String(eligibleRuns[0].id));
+
+      let resolvedRunId = "";
+      if (
+        initialRunId &&
+        eligibleRuns.some((r) => String(r.id) === String(initialRunId))
+      ) {
+        resolvedRunId = String(initialRunId);
+        setActiveOptimizationRunId(resolvedRunId);
+      } else if (
+        activeOptimizationRunId &&
+        eligibleRuns.some((r) => String(r.id) === String(activeOptimizationRunId))
+      ) {
+        resolvedRunId = String(activeOptimizationRunId);
+      } else if (activeScan) {
+        const matchedRun = findMatchingOptimizationRun(eligibleRuns, activeScan);
+        if (matchedRun) {
+          resolvedRunId = String(matchedRun.id);
+          setActiveOptimizationRunId(matchedRun.id);
+        }
+      } else if (eligibleRuns.length > 0) {
+        resolvedRunId = String(eligibleRuns[0].id);
       }
-      if (expList.length > 0 && !activeExperiment) {
+
+      setOptimizationRunId(resolvedRunId);
+
+      if (resolvedRunId) {
+        await loadMatchingExperimentForRun(resolvedRunId, expList);
+      } else if (!activeScan && expList.length > 0) {
         const detail = await getValidationExperimentById(expList[0].id);
         setActiveExperiment(detail || expList[0]);
+      } else {
+        setActiveExperiment(null);
       }
     } catch (err) {
       setError(getApiErrorMessage(err, "Failed to load validation data."));
@@ -80,7 +131,7 @@ export default function ValidationPage() {
   useEffect(() => {
     loadInitial();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [activeScan?.id]);
 
   const handleRunValidation = async (e) => {
     e.preventDefault();
@@ -114,9 +165,31 @@ export default function ValidationPage() {
     setWarning("");
     try {
       const detail = await getValidationExperimentById(id);
-      if (detail) setActiveExperiment(detail);
+      if (detail) {
+        setActiveExperiment(detail);
+        if (
+          detail.optimizationRunId &&
+          runs.some((r) => String(r.id) === String(detail.optimizationRunId))
+        ) {
+          const runStr = String(detail.optimizationRunId);
+          setOptimizationRunId(runStr);
+          setActiveOptimizationRunId(runStr);
+        }
+      }
     } catch (err) {
       setError(getApiErrorMessage(err, "Failed to load experiment details."));
+    }
+  };
+
+  const handleRunSelectionChange = async (nextRunId) => {
+    setOptimizationRunId(nextRunId);
+    setActiveOptimizationRunId(nextRunId || null);
+    setError("");
+    setWarning("");
+    try {
+      await loadMatchingExperimentForRun(nextRunId, experiments);
+    } catch (err) {
+      setError(getApiErrorMessage(err, "Failed to load matching experiment."));
     }
   };
 
@@ -212,6 +285,19 @@ export default function ValidationPage() {
           Run repeated live Playwright Chromium scans comparing your original uploaded website archive
           against its optimized build under identical cache-disabled conditions.
         </p>
+        {activeScan && (
+          <div className="p-2.5 rounded-none bg-[#0B2118] border-2 border-[#1E4A36] text-xs text-[#FAF8F3]/85 flex flex-wrap items-center justify-between gap-2 mt-2">
+            <span>
+              <strong className="text-[#6EE7B7]">ACTIVE WEBSITE CONTEXT:</strong>{" "}
+              <span className="font-mono">{activeScan.url || `Scan #${activeScan.id}`}</span> (Scan #{activeScan.id})
+            </span>
+            {optimizationRunId && (
+              <span className="font-metric text-[#6EE7B7]">
+                Target Run #{optimizationRunId}
+              </span>
+            )}
+          </div>
+        )}
       </header>
 
       {error && (
@@ -252,11 +338,13 @@ export default function ValidationPage() {
             </label>
             <select
               value={optimizationRunId}
-              onChange={(e) => setOptimizationRunId(e.target.value)}
+              onChange={(e) => handleRunSelectionChange(e.target.value)}
               className="w-full rounded-none border-2 border-[#102B20] bg-[#F2EFE7] text-[#102B20] px-3 py-2 text-sm focus:outline-none focus:bg-[#FAF8F3]"
             >
               <option value="">
-                Built-in Controlled Benchmark (research/test-website)
+                {activeScan
+                  ? "Select a .zip optimization run (or built-in benchmark)..."
+                  : "Built-in Controlled Benchmark (research/test-website)"}
               </option>
               {runs.map((r) => (
                 <option key={r.id} value={r.id}>
@@ -289,6 +377,34 @@ export default function ValidationPage() {
           {running ? "Running Playwright Scans..." : "Run Validation Experiment"}
         </button>
       </form>
+
+      {!loading && activeScan && !optimizationRunId && !activeExperiment && (
+        <section className="bg-[#FAF8F3] text-[#102B20] border-2 border-[#102B20] rounded-none p-5 space-y-2">
+          <p className="text-xs font-bold tracking-[0.12em] uppercase text-[#1E4A36]">
+            Active Website · #{activeScan.id}
+          </p>
+          <p className="text-sm text-[#102B20]">
+            No <code>.zip</code> bundle uploaded yet for{" "}
+            <strong className="font-mono break-all">{activeScan.url || `Scan #${activeScan.id}`}</strong>.{" "}
+            <Link to="/optimization" className="font-semibold underline text-[#1E4A36]">
+              Upload its static build <code>.zip</code> in Optimizer
+            </Link>{" "}
+            to validate it, or select a saved <code>.zip</code> run / experiment below.
+          </p>
+        </section>
+      )}
+
+      {!loading && optimizationRunId && !activeExperiment && (
+        <section className="bg-[#FAF8F3] text-[#102B20] border-2 border-[#102B20] rounded-none p-5 space-y-2">
+          <p className="text-xs font-bold tracking-[0.12em] uppercase text-[#1E4A36]">
+            Run #{optimizationRunId} Ready for Validation
+          </p>
+          <p className="text-sm text-[#102B20]">
+            No validation experiment has been recorded yet for Optimization Run <strong>#{optimizationRunId}</strong>.
+            Click <strong>Run Validation Experiment</strong> above to capture repeated Playwright proof, or inspect another saved experiment below.
+          </p>
+        </section>
+      )}
 
       {activeExperiment && (
         <section className="bg-[#FAF8F3] text-[#102B20] border-2 border-[#102B20] rounded-none p-5 space-y-4">

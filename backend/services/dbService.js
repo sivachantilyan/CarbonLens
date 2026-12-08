@@ -298,6 +298,12 @@ async function getAnalysisHistory(userId, limit = 20) {
              a.page_size >= 0.001
              OR (COALESCE(a.image_bytes, 0) + COALESCE(a.script_bytes, 0) + COALESCE(a.style_bytes, 0) + COALESCE(a.font_bytes, 0)) > 0
            )
+           AND LOWER(w.url) NOT LIKE 'http://127.0.0.1:%/controlled-site/%'
+           AND LOWER(w.url) NOT LIKE 'http://localhost:%/controlled-site/%'
+           AND LOWER(w.url) NOT LIKE 'https://127.0.0.1:%/controlled-site/%'
+           AND LOWER(w.url) NOT LIKE 'https://localhost:%/controlled-site/%'
+           AND LOWER(w.url) NOT LIKE 'http://127.0.0.1/controlled-site/%'
+           AND LOWER(w.url) NOT LIKE 'http://localhost/controlled-site/%'
          ORDER BY a.id DESC
          LIMIT ${safeLimit}`,
         [userId]

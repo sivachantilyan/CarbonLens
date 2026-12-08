@@ -98,9 +98,16 @@ export async function measureControlledSitesBrowser(runId = null) {
     : null;
 }
 
-export async function uploadOptimizationZip(file) {
+export async function uploadOptimizationZip(file, metadata = {}) {
   const formData = new FormData();
   formData.append("file", file);
+  const parsedAnalysisId = Number(metadata?.analysisId);
+  if (Number.isInteger(parsedAnalysisId) && parsedAnalysisId > 0) {
+    formData.append("analysisId", String(parsedAnalysisId));
+  }
+  if (typeof metadata?.targetUrl === "string" && metadata.targetUrl.trim()) {
+    formData.append("targetUrl", metadata.targetUrl.trim());
+  }
   const { data } = await api.post("/api/v2/optimization/upload-zip", formData, {
     headers: { "Content-Type": "multipart/form-data" },
   });
