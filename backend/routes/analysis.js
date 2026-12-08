@@ -4,8 +4,13 @@ const router = express.Router();
 
 // 1. Core Service Imports
 const { analyzeUrlPerformanceOnly, analyzeUrlSeoSuite } = require('../services/analysisService');
-const { normalizeAnalysisData, checkGreenHosting } = require('../services/normalizationService');
+const {
+    normalizeAnalysisData,
+    checkGreenHosting,
+    calculateGrade,
+} = require('../services/normalizationService');
 const authenticateToken = require('../middleware/authMiddleware');
+const { validatePublicHttpUrl } = require('../utils/urlValidator');
 const {
     saveAnalysisResult,
     saveAnalysisPayload,
@@ -25,16 +30,6 @@ const { fetchSeoAiAdvice } = require('./seoRecommendations');
 function toSafeNumber(value) {
     const parsed = Number(value);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-}
-
-function calculateGrade(score) {
-    if (score >= 95) return 'A+';
-    if (score >= 90) return 'A';
-    if (score >= 80) return 'B';
-    if (score >= 65) return 'C';
-    if (score >= 50) return 'D';
-    if (score >= 35) return 'E';
-    return 'F';
 }
 
 function buildMetricsPayloadForAi(normalized, rawData) {
@@ -84,11 +79,34 @@ function buildMetricsPayloadForAi(normalized, rawData) {
     };
 }
 
+function buildTopHeavyAssets(assetDetails, limit = 10) {
+    if (!Array.isArray(assetDetails) || assetDetails.length === 0) return [];
+    return assetDetails
+        .filter((a) => a && Number(a.bytes) > 0)
+        .sort((a, b) => Number(b.bytes) - Number(a.bytes))
+        .slice(0, limit)
+        .map((a) => {
+            let filename = String(a.url || 'asset');
+            try {
+                const parsed = new URL(filename);
+                const seg = parsed.pathname.split('/').filter(Boolean).pop();
+                filename = seg || parsed.hostname;
+            } catch (_) {}
+            return {
+                url: a.url,
+                filename,
+                resourceType: a.resourceType || 'other',
+                bytes: Number(a.bytes),
+            };
+        });
+}
+
 function buildPerformanceResponse(url, normalized, metricsPayloadForAi, options = {}) {
     const {
         performanceAiAdvice = [],
         writeDbReceipt = null,
         persistenceStatus = 'STORED',
+        topHeavyAssets = [],
     } = options;
     const display = metricsPayloadForAi.display;
     const grade = calculateGrade(normalized.carbonScore);
@@ -112,6 +130,7 @@ function buildPerformanceResponse(url, normalized, metricsPayloadForAi, options 
                 { CLASSIFICATION: 'COMPRESSED_STYLES', COUNT: display.styleCount, RAW_WEIGHT: `${display.stylesMB} MB` },
                 { CLASSIFICATION: 'EMBEDDED_FONTS', COUNT: display.fontCount, RAW_WEIGHT: `${display.fontsMB} MB` },
             ],
+            TOP_HEAVY_ASSETS: topHeavyAssets,
         },
         PHASE_2_ENVIRONMENTAL_RECONSTRUCTION: {
             STATUS: 'CALCULATION_MATRIX_ENGAGED',
@@ -120,6 +139,8 @@ function buildPerformanceResponse(url, normalized, metricsPayloadForAi, options 
                 IS_GREEN_PROVIDER:
                     normalized.isGreenHost === 1 || normalized.isGreenHost === true,
                 PROVIDER_SOURCE_CREDIT: 'The Green Web Foundation API',
+                RECOMMENDED_GREEN_PROVIDERS: normalized.recommendedGreenProviders || [],
+                GREEN_DIRECTORY_URL: normalized.directoryUrl || null,
             },
             RECONSTRUCTED_METRICS: {
                 CARBON_EFFICIENCY_SCORE: `${normalized.carbonScore}/100`,
@@ -159,22 +180,39 @@ router.post('/', authenticateToken, async (req, res) => {
     const { url } = req.body;
     if (!url) return res.status(400).json({ error: "ERR_TARGET_VECTOR_EMPTY" });
 
+    let safeUrl;
+    try {
+        const validated = await validatePublicHttpUrl(url);
+        safeUrl = validated.normalizedUrl;
+    } catch (urlErr) {
+        return res.status(400).json({ error: urlErr.message });
+    }
+
     const userId = req.user.id;
 
     try {
-        console.log('analysis route started (Performance Only) for', url);
+        console.log('analysis route started (Performance Only) for', safeUrl);
 
         // =========================================================================
         // STEP 3 HOOK: Pull both network metrics + speed metrics from service layer
         // =========================================================================
         const [scrapeResult, isGreenHost] = await Promise.all([
-            analyzeUrlPerformanceOnly(url),
-            checkGreenHosting(url),
+            analyzeUrlPerformanceOnly(safeUrl, { captureAssetDetails: true }),
+            checkGreenHosting(safeUrl),
         ]);
         const rawData = scrapeResult.networkMetrics || {};
         const speedData = scrapeResult.speedMetrics || {};
 
-        const normalized = await normalizeAnalysisData(url, rawData, speedData, { isGreenHost });
+        if (scrapeResult.emptyCapture || !(Number(rawData.totalBytes) > 0)) {
+            return res.status(422).json({
+                SESSION_STATUS: 'EMPTY_CAPTURE',
+                error:
+                    scrapeResult.blockedReason ||
+                    'Target URL blocked automated capture or returned 0 bytes and cannot be scored.',
+            });
+        }
+
+        const normalized = await normalizeAnalysisData(safeUrl, rawData, speedData, { isGreenHost });
         const metricsPayloadForAi = buildMetricsPayloadForAi(normalized, rawData);
 
         let persistenceStatus = 'STORED';
@@ -182,7 +220,7 @@ router.post('/', authenticateToken, async (req, res) => {
         const dbStartTime = Date.now();
         try {
             console.log('💾 [DATABASE] Saving analysis record...');
-            writeDbReceipt = await saveAnalysisResult(userId, url, {
+            writeDbReceipt = await saveAnalysisResult(userId, safeUrl, {
                 pageWeightMB: normalized.pageWeightMB,
                 carbonScore: normalized.carbonScore,
                 co2EstimateGrams: normalized.co2EstimateGrams,
@@ -200,25 +238,39 @@ router.post('/', authenticateToken, async (req, res) => {
             console.error('❌ [DATABASE] ERROR:', dbError.message);
         }
 
-        const finalResponse = buildPerformanceResponse(url, normalized, metricsPayloadForAi, {
+        const finalResponse = buildPerformanceResponse(safeUrl, normalized, metricsPayloadForAi, {
             writeDbReceipt,
             persistenceStatus,
             performanceAiAdvice: [],
+            topHeavyAssets: buildTopHeavyAssets(scrapeResult.assetDetails),
         });
 
         if (writeDbReceipt?.insertId && persistenceStatus === 'STORED') {
-            void saveAnalysisPayload(writeDbReceipt.insertId, userId, finalResponse).catch((payloadError) => {
+            try {
+                await saveAnalysisPayload(writeDbReceipt.insertId, userId, finalResponse);
+            } catch (payloadError) {
                 console.error('Failed to save initial analysis payload:', payloadError.message);
-            });
+            }
         }
 
         res.status(200).json(finalResponse);
         return;
     } catch (error) {
+        if (error?.statusCode === 422 || error?.code === 'EMPTY_CAPTURE') {
+            return res.status(422).json({
+                SESSION_STATUS: 'EMPTY_CAPTURE',
+                error:
+                    error.message ||
+                    'Target URL blocked automated capture or returned 0 bytes and cannot be scored.',
+            });
+        }
         console.error('analysis route failed:', error);
         res.status(500).json({
             SESSION_STATUS: "CRITICAL_VECTOR_FAILURE",
-            DIAGNOSTIC_EXCEPTION: error.message
+            DIAGNOSTIC_EXCEPTION:
+                process.env.NODE_ENV === 'production'
+                    ? 'Internal diagnostic failure.'
+                    : error.message,
         });
     }
 });
@@ -238,10 +290,29 @@ router.post('/seo-audit', authenticateToken, async (req, res) => {
                 .json({ error: "Missing required parameters: url and analysis_id." });
         }
 
+        let safeUrl;
+        try {
+            const validated = await validatePublicHttpUrl(url);
+            safeUrl = validated.normalizedUrl;
+        } catch (urlErr) {
+            return res.status(400).json({ error: urlErr.message });
+        }
+
+        const existing = await getAnalysisById(userId, analysis_id);
+        if (!existing) {
+            return res.status(404).json({ error: "Analysis record not found for this user." });
+        }
+
         console.log(`[SEO Engine] Starting deep crawler suite for Analysis Record ID: ${analysis_id}`);
 
-        const seoAuditData = await analyzeUrlSeoSuite(url);
-        const computedSeoAdvice = await fetchSeoAiAdvice(seoAuditData);
+        const seoAuditData = await analyzeUrlSeoSuite(safeUrl);
+        const seoAdviceResult = await fetchSeoAiAdvice(seoAuditData);
+        const computedSeoAdvice = Array.isArray(seoAdviceResult)
+            ? seoAdviceResult
+            : seoAdviceResult.recommendations || [];
+        const aiMetadata = Array.isArray(seoAdviceResult)
+            ? { source: 'unknown', fallbackReason: null }
+            : seoAdviceResult.aiMetadata || { source: 'unknown', fallbackReason: null };
 
         await updateSeoMetadata(analysis_id, userId, seoAuditData);
 
@@ -250,6 +321,7 @@ router.post('/seo-audit', authenticateToken, async (req, res) => {
             DATABASE_RECORD_ID: Number(analysis_id),
             SEO_METRICS_REPORT: seoAuditData,
             AI_STRUCTURAL_OPTIMIZATIONS: computedSeoAdvice,
+            AI_STRUCTURAL_METADATA: aiMetadata,
         };
 
         await saveSeoAuditPayload(analysis_id, userId, seoResponse);
@@ -259,7 +331,10 @@ router.post('/seo-audit', authenticateToken, async (req, res) => {
         console.error('SEO Audit Route Failure:', error);
         res.status(500).json({
             SESSION_STATUS: "SEO_AUDIT_FAILURE",
-            DIAGNOSTIC_EXCEPTION: error.message
+            DIAGNOSTIC_EXCEPTION:
+                process.env.NODE_ENV === 'production'
+                    ? 'Internal SEO audit failure.'
+                    : error.message,
         });
     }
 });

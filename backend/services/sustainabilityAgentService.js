@@ -1,7 +1,11 @@
 // backend/services/sustainabilityAgentService.js
 // Module 1: AI Sustainability Agent (Enhanced Gemini 2.5 Flash + Evidence Extraction + Strict Validation + Deterministic Fallback)
 const { OpenAI } = require('openai');
-const { calculateSustainabilityMetrics } = require('./normalizationService');
+const {
+    calculateSustainabilityMetrics,
+    VERIFIED_GREEN_PROVIDERS,
+    GREEN_WEB_DIRECTORY_URL,
+} = require('./normalizationService');
 
 const VALID_PRIORITIES = ['HIGH', 'MEDIUM', 'LOW'];
 const VALID_DIFFICULTIES = ['LOW', 'MEDIUM', 'HIGH'];
@@ -17,10 +21,16 @@ const VALID_CATEGORIES = [
     'Page Weight',
 ];
 
-const DEFAULT_AI_MODEL = process.env.AI_MODEL || 'gemini-2.5-flash';
+function getAiModel() {
+    return process.env.AI_MODEL || process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
+}
+
+function getAiTimeoutMs() {
+    return Number(process.env.AI_TIMEOUT_MS) || 30000;
+}
+
 const DEFAULT_AI_BASE_URL =
     process.env.AI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/';
-const DEFAULT_AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 35000;
 
 function toNonNegNum(value) {
     const n = Number(value);
@@ -115,7 +125,19 @@ function buildStructuredScanInput(input = {}) {
         false
     );
 
-    const calc = calculateSustainabilityMetrics({ totalBytes, isGreenHost });
+    const calc =
+        totalBytes > 0
+            ? calculateSustainabilityMetrics({ totalBytes, isGreenHost })
+            : {
+                  totalBytes: 0,
+                  pageWeightMB: 0,
+                  energyUsedKWh: 0,
+                  carbonIntensity: isGreenHost ? 312 : 442,
+                  co2EstimateGrams: 0,
+                  co2EstimateGramsPrecise: 0,
+                  carbonScore: 0,
+                  grade: 'N/A',
+              };
 
     const totalRequests = Math.floor(
         toNonNegNum(
@@ -161,9 +183,16 @@ function buildStructuredScanInput(input = {}) {
             ? payload.AI_SUSTAINABILITY_OPTIMIZATIONS.map((x) => x.title).filter(Boolean)
             : [];
 
+    const rawTargetUrl = input.targetUrl || input.url || payload.TARGET_HOST || 'unknown';
+    const safeTargetUrl =
+        String(rawTargetUrl)
+            .replace(/[\r\n\t\x00-\x1f]/g, ' ')
+            .trim()
+            .slice(0, 256) || 'unknown';
+
     return {
         analysisId: input.analysisId ?? input.id ?? null,
-        targetUrl: input.targetUrl || input.url || payload.TARGET_HOST || 'unknown',
+        targetUrl: safeTargetUrl,
         totalBytes,
         pageWeightMB: Number(calc.pageWeightMB.toFixed(4)),
         imageBytes,
@@ -352,7 +381,7 @@ function extractMeasurableIssues(scan) {
             issue: 'Host not verified in Green Web Foundation directory',
             measuredFacts: `The Green Web Foundation API returned green=false for this domain, so CarbonLens applied the standard 442 gCO2/kWh calculation factor rather than 312 gCO2/kWh.`,
             engineeringInference: 'Because the host is not verified in the Green Web Foundation dataset, the calculated CO2 estimate uses the higher grid carbon intensity factor (actual data-center electricity mix is not directly measured by the scanner).',
-            generalSuggestion: 'Check whether your hosting or CDN provider offers verified renewable energy registration in the Green Web Foundation directory, or consider green-verified infrastructure.',
+            generalSuggestion: `Check whether your hosting or CDN provider offers verified renewable energy registration in the Green Web Foundation directory (${GREEN_WEB_DIRECTORY_URL}), or consider verified green providers such as Cloudflare Pages / Workers, Google Cloud Platform, GreenGeeks, Kualo, or DreamHost.`,
             expectedImprovement: 'Lowers the assumed carbon intensity factor used in sustainability calculations if migrated to verified green hosting.',
             difficulty: 'HIGH',
         });
@@ -377,6 +406,29 @@ function extractMeasurableIssues(scan) {
     return issues.slice(0, 6);
 }
 
+function extractFirstJsonObject(rawContent) {
+    const cleaned = String(rawContent || '')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+
+    try {
+        return JSON.parse(cleaned);
+    } catch (directErr) {
+        const firstBrace = cleaned.indexOf('{');
+        const lastBrace = cleaned.lastIndexOf('}');
+        if (firstBrace !== -1 && lastBrace > firstBrace) {
+            try {
+                return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+            } catch (sliceErr) {
+                throw new Error(`INVALID_JSON: ${sliceErr.message}`);
+            }
+        }
+        throw new Error(`INVALID_JSON: ${directErr.message}`);
+    }
+}
+
 /**
  * Validates and normalizes AI JSON response strictly against CarbonLens 2.0 schema.
  * Throws descriptive errors if invalid JSON or missing required fields.
@@ -386,18 +438,7 @@ function validateAgentResponse(rawContent) {
         throw new Error('EMPTY_AI_RESPONSE');
     }
 
-    const cleaned = rawContent
-        .trim()
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
-
-    let parsed;
-    try {
-        parsed = JSON.parse(cleaned);
-    } catch (err) {
-        throw new Error(`INVALID_JSON: ${err.message}`);
-    }
+    const parsed = extractFirstJsonObject(rawContent);
 
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('INVALID_SCHEMA: Root response must be a JSON object.');
@@ -526,6 +567,7 @@ function buildDeterministicFallbackReport(scan, detectedIssues, fallbackReason) 
         analysisId: scan.analysisId,
         targetUrl: scan.targetUrl,
         provenance: 'RULE-BASED',
+        source: 'telemetry_fallback',
         generationMode: 'deterministic_fallback',
         modelName: null,
         fallbackReason: fallbackReason || 'Gemini API unavailable',
@@ -574,6 +616,12 @@ function buildDeterministicFallbackReport(scan, detectedIssues, fallbackReason) 
 }
 
 function buildAgentPrompt(scan, detectedIssues) {
+    const greenProviderContext = !scan.isGreenHost
+        ? `\n- Verified Green Hosting Alternatives (Green Web Foundation Directory: ${GREEN_WEB_DIRECTORY_URL}):\n${VERIFIED_GREEN_PROVIDERS.map(
+              (p) => `  * ${p.name} [${p.tier}] — ${p.credential}`
+          ).join('\n')}`
+        : '';
+
     return `Analyze these REAL website scan measurements and return a concise JSON sustainability report.
 
 RULES:
@@ -583,7 +631,8 @@ RULES:
    - "measuredFacts": exact scan numbers observed
    - "engineeringInference": technical reasoning inferred from those measurements
    - "generalSuggestion": actionable optimization steps
-4. Return ONLY valid JSON (no markdown fences). Keep each field concise (1-2 sentences).
+4. When Green Web Foundation is Not verified, recommend specific verified green providers from the alternatives list below tailored to this site's architecture (e.g., Cloud & Edge for JS-heavy/global apps vs. Managed & Shared Hosting for traditional sites).
+5. Return ONLY valid JSON (no markdown fences). Keep each field concise (1-2 sentences).
 
 SCAN MEASUREMENTS:
 - URL: ${scan.targetUrl}
@@ -596,7 +645,7 @@ SCAN MEASUREMENTS:
 - Requests: ${scan.totalRequests} total, ${scan.thirdPartyRequests} third-party (${scan.thirdPartyRatioPct}%)
 - Timing: TTFB=${scan.timeToFirstByteMs}ms, DOMContentLoaded=${scan.domContentLoadedMs}ms, Load=${scan.pageLoadTimeMs}ms
 - Calculated Estimates (0.06 kWh/GB): energy=${scan.energyEstimateKWh} kWh, CO2=${scan.co2EstimateGrams} g, score=${scan.carbonScore}/100 (Grade ${scan.grade})
-- Green Web Foundation: ${scan.isGreenHost ? 'Verified green (312 gCO2/kWh)' : 'Not verified (442 gCO2/kWh)'}
+- Green Web Foundation: ${scan.isGreenHost ? 'Verified green (312 gCO2/kWh)' : 'Not verified (442 gCO2/kWh)'}${greenProviderContext}
 - Signals: ${detectedIssues.map((i) => `[${i.severity}] ${i.issue}`).join('; ')}
 
 JSON SCHEMA:
@@ -654,8 +703,8 @@ async function callWithTimeout(promiseFactory, timeoutMs) {
 async function runSustainabilityAgent(rawInput, options = {}) {
     const scan = buildStructuredScanInput(rawInput);
     const detectedIssues = extractMeasurableIssues(scan);
-    const timeoutMs = Number(options.timeoutMs) || DEFAULT_AI_TIMEOUT_MS;
-    const modelName = options.modelName || DEFAULT_AI_MODEL;
+    const timeoutMs = Number(options.timeoutMs) || getAiTimeoutMs();
+    const modelName = options.modelName || getAiModel();
     const client = options.llmClient !== undefined ? options.llmClient : createOpenAiClient();
 
     if (!client) {
@@ -725,7 +774,13 @@ async function runSustainabilityAgent(rawInput, options = {}) {
                 ? 'Gemini API rate limit (HTTP 429) — fell back to deterministic evidence engine.'
                 : error?.code === 'AI_TIMEOUT' || error?.name === 'AbortError'
                     ? `Gemini API timeout (${timeoutMs}ms) — fell back to deterministic evidence engine.`
-                    : `Gemini API/validation error (${error?.message || 'unknown'}) — fell back to deterministic evidence engine.`;
+                    : 'Gemini API or schema validation failed — fell back to deterministic evidence engine.';
+
+        console.warn('[sustainabilityAgentService] Gemini fallback triggered:', {
+            status: error?.status || error?.code || null,
+            message: error?.message,
+            type: error?.constructor?.name,
+        });
 
         return buildDeterministicFallbackReport(scan, detectedIssues, reason);
     }

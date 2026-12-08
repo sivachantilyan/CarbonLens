@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 
 function isValidUrl(value) {
   try {
@@ -9,9 +9,15 @@ function isValidUrl(value) {
   }
 }
 
-export default function UrlInputForm({ onSubmit, loading }) {
-  const [url, setUrl] = useState("");
+export default function UrlInputForm({ onSubmit, loading, initialUrl = "" }) {
+  const [url, setUrl] = useState(initialUrl);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (initialUrl) {
+      setUrl(initialUrl);
+    }
+  }, [initialUrl]);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -24,9 +30,12 @@ export default function UrlInputForm({ onSubmit, loading }) {
   };
 
   return (
-    <form onSubmit={handleSubmit} className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
-      <label className="block text-sm font-medium text-slate-700 mb-2">
-        Website URL
+    <form
+      onSubmit={handleSubmit}
+      className="bg-[#FAF8F3] text-[#102B20] p-6 rounded-[2px] border-2 border-[#102B20]"
+    >
+      <label className="block text-xs font-bold tracking-[0.14em] uppercase text-[#102B20]/75 mb-2">
+        TARGET WEBSITE URL
       </label>
       <div className="flex flex-col sm:flex-row gap-3">
         <input
@@ -34,18 +43,18 @@ export default function UrlInputForm({ onSubmit, loading }) {
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           placeholder="https://example.com"
-          className="flex-1 px-4 py-2 rounded-md border border-slate-300 focus:outline-none focus:ring-2 focus:ring-brand"
+          className="flex-1 px-4 py-3 rounded-[2px] bg-white border-2 border-[#102B20]/25 font-metric text-sm text-[#102B20] focus:outline-none focus:border-[#102B20]"
           disabled={loading}
         />
         <button
           type="submit"
           disabled={loading}
-          className="px-5 py-2 rounded-md bg-brand text-white font-medium hover:bg-brand-dark disabled:opacity-60"
+          className="px-6 py-3 rounded-[2px] bg-[#0B2118] text-[#FAF8F3] border-2 border-[#0B2118] text-xs font-bold tracking-[0.12em] uppercase hover:bg-[#123024] disabled:opacity-60 transition-colors"
         >
-          {loading ? "Analyzing..." : "Analyze"}
+          {loading ? "SCANNING..." : "RUN CARBON CHECK →"}
         </button>
       </div>
-      {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
+      {error && <p className="mt-2 text-sm text-red-700 font-medium">{error}</p>}
     </form>
   );
 }

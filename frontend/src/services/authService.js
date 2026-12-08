@@ -14,3 +14,8 @@ export async function refreshAccessToken() {
   const { data } = await api.post("/auth/refresh");
   return data;
 }
+
+export async function logoutUser() {
+  const { data } = await api.post("/auth/logout");
+  return data;
+}

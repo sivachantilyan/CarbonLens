@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
+import { logoutUser } from "../services/authService";
 
 const AuthContext = createContext(null);
 
@@ -30,7 +31,12 @@ export function AuthProvider({ children }) {
     setUser(u || null);
   };
 
-  const logout = () => {
+  const logout = async () => {
+    try {
+      await logoutUser();
+    } catch (_) {
+      // Clear local state even if server cookie revocation fails
+    }
     setAccessToken(null);
     setUser(null);
   };

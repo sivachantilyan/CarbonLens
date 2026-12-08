@@ -59,14 +59,20 @@ export async function getSimulationById(id) {
 // =============================================================================
 // Module 3: Actual Website Optimization (/api/v2/optimization)
 // =============================================================================
-export async function getControlledSiteStatus() {
-  const { data } = await api.get("/api/v2/optimization/site-status");
+export async function getControlledSiteStatus(runId = null) {
+  const params = runId ? { runId } : {};
+  const { data } = await api.get("/api/v2/optimization/site-status", { params });
   return data?.site || null;
 }
 
 export async function runControlledOptimization(options) {
   const { data } = await api.post("/api/v2/optimization/run", options);
-  return data?.run || null;
+  if (!data?.run) return null;
+  return {
+    ...data.run,
+    persisted: data.persisted !== false,
+    persistenceError: data.persistenceError || null,
+  };
 }
 
 export async function getOptimizationRuns(limit = 20) {
@@ -74,7 +80,123 @@ export async function getOptimizationRuns(limit = 20) {
   return data?.runs || [];
 }
 
-export async function measureControlledSitesBrowser() {
-  const { data } = await api.post("/api/v2/optimization/measure-browser");
-  return data?.measurements || null;
+export async function getOptimizationRunById(id) {
+  const { data } = await api.get(`/api/v2/optimization/runs/${id}`);
+  return data?.run || null;
+}
+
+export async function measureControlledSitesBrowser(runId = null) {
+  const payload = runId ? { runId } : {};
+  const { data } = await api.post("/api/v2/optimization/measure-browser", payload);
+  return data?.measurements
+    ? {
+        ...data.measurements,
+        runId: data.runId || null,
+        persisted: Boolean(data.persisted),
+        persistenceError: data.persistenceError || null,
+      }
+    : null;
+}
+
+export async function uploadOptimizationZip(file) {
+  const formData = new FormData();
+  formData.append("file", file);
+  const { data } = await api.post("/api/v2/optimization/upload-zip", formData, {
+    headers: { "Content-Type": "multipart/form-data" },
+  });
+  return {
+    run: data?.run || null,
+    beforeAudit:
+      data?.beforeAudit ||
+      data?.run?.beforeAudit ||
+      data?.run?.summary?.beforeAudit ||
+      null,
+    afterAudit:
+      data?.afterAudit ||
+      data?.run?.afterAudit ||
+      data?.run?.summary?.afterAudit ||
+      null,
+    dashboardAudit:
+      data?.dashboardAudit ||
+      data?.run?.dashboardAudit ||
+      data?.run?.summary?.dashboardAudit ||
+      null,
+    persisted: data?.persisted !== false,
+    persistenceError: data?.persistenceError || null,
+  };
+}
+
+export async function downloadOptimizedZip(runId) {
+  const response = await api.get(`/api/v2/optimization/runs/${runId}/download`, {
+    responseType: "blob",
+  });
+  const url = window.URL.createObjectURL(response.data);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `carbonlens-optimized-${runId}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
+}
+
+// =============================================================================
+// Module 4: Before-and-After Validation (/api/v2/validation)
+// =============================================================================
+export async function runValidation({
+  repetitions = 3,
+  experimentName = "Controlled Website Before-and-After Validation",
+  optimizationRunId = null,
+}) {
+  const { data } = await api.post("/api/v2/validation/run", {
+    repetitions,
+    experimentName,
+    optimizationRunId: optimizationRunId || null,
+  });
+  return {
+    experiment: data?.experiment || null,
+    persisted: data?.persisted !== false,
+    persistenceError: data?.persistenceError || null,
+  };
+}
+
+export async function getValidationExperiments(limit = 20) {
+  const { data } = await api.get("/api/v2/validation/experiments", { params: { limit } });
+  return data?.experiments || [];
+}
+
+export async function getValidationExperimentById(id) {
+  const { data } = await api.get(`/api/v2/validation/experiments/${id}`);
+  return data?.experiment || null;
+}
+
+export async function exportValidationExperiment(id, format = "json") {
+  const response = await api.get(`/api/v2/validation/experiments/${id}/export`, {
+    params: { format },
+    responseType: "blob",
+  });
+  return response.data;
+}
+
+// =============================================================================
+// Module 5: CatBoost ML Predictor (/api/v2/ml)
+// =============================================================================
+export async function getMlStatus() {
+  const { data } = await api.get("/api/v2/ml/status");
+  return data;
+}
+
+export async function extractMlFeatures(analysisId) {
+  const { data } = await api.post("/api/v2/ml/extract-features", { analysisId });
+  return data;
+}
+
+export async function predictMlCarbon(payload) {
+  const { data } = await api.post("/api/v2/ml/predict", payload);
+  return data;
+}
+
+export async function trainMlModel() {
+  const { data } = await api.post("/api/v2/ml/train");
+  return data;
 }

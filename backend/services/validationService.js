@@ -259,22 +259,35 @@ async function executeSingleControlledScan(targetUrl, version, runIndex, scanOpt
 /**
  * Executes a controlled Before-and-After Validation Experiment with N repetitions.
  */
+function findEntryFile(dirPath) {
+    for (const name of ['index.html', 'index.htm']) {
+        const p = path.join(dirPath, name);
+        if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+    }
+    return null;
+}
+
 async function runBeforeAfterValidation({
     originalUrl,
     optimizedUrl,
+    originalDir = null,
+    optimizedDir = null,
     repetitions = 3,
     experimentName = 'Controlled Website Before-and-After Validation',
     optimizationRunId = null,
     userId = null,
     persistIndividualToAnalysis = false,
     browserOptions = {},
+    controlledAuthToken = null,
 } = {}) {
     await ensureOriginalBaselineExists();
 
-    if (!fs.existsSync(path.join(ORIGINAL_DIR, 'index.html'))) {
-        throw new Error('Original controlled test website is missing.');
+    const targetOrigDir = originalDir || ORIGINAL_DIR;
+    if (!findEntryFile(targetOrigDir)) {
+        throw new Error('Original controlled test website entry HTML is missing.');
     }
-    if (!fs.existsSync(path.join(OPTIMIZED_DIR, 'index.html'))) {
+    const targetOptDir = optimizedDir || OPTIMIZED_DIR;
+    if (!findEntryFile(targetOptDir)) {
         throw new Error(
             'Optimized controlled test website has not been generated yet. Run Module 3 (Website Optimization) first.'
         );
@@ -284,6 +297,8 @@ async function runBeforeAfterValidation({
     const scanOptions = {
         ...DEFAULT_VALIDATION_BROWSER_CONFIG,
         ...browserOptions,
+        allowControlledLocal: true,
+        controlledAuthToken,
     };
 
     const baselineScans = [];
@@ -336,7 +351,8 @@ async function runBeforeAfterValidation({
 }
 
 function csvEscape(val) {
-    const str = val === null || val === undefined ? '' : String(val);
+    const raw = val === null || val === undefined ? '' : String(val);
+    const str = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
     if (/[",\n\r]/.test(str)) {
         return `"${str.replace(/"/g, '""')}"`;
     }

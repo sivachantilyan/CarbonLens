@@ -16,6 +16,9 @@ const authenticateToken = (req, res, next) => {
         if (err) {
             return res.status(403).json({ error: "Invalid token" });
         }
+        if (user?.purpose || !Number.isInteger(Number(user?.id)) || Number(user.id) <= 0) {
+            return res.status(403).json({ error: "Forbidden token scope" });
+        }
         req.user = user;
         next();
     });

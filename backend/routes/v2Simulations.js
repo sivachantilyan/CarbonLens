@@ -4,6 +4,7 @@ const router = express.Router();
 const authenticateToken = require('../middleware/authMiddleware');
 const {
     SCENARIO_CATALOG,
+    extractBaselineFromAnalysisRow,
     runWhatIfSimulation,
     runScenarioComparisonSuite,
 } = require('../services/simulationService');
@@ -23,6 +24,27 @@ router.get('/scenarios', authenticateToken, (req, res) => {
         resultType: 'SIMULATED / HYPOTHETICAL RESULTS',
         scenarios: SCENARIO_CATALOG,
     });
+});
+
+/**
+ * GET /api/v2/simulations/baseline/:scanId
+ * Returns normalized baseline summary including topHeavyAssets for a user-owned scan.
+ */
+router.get('/baseline/:scanId', authenticateToken, async (req, res) => {
+    try {
+        const parsedId = Number(req.params.scanId);
+        if (!Number.isInteger(parsedId) || parsedId <= 0) {
+            return res.status(400).json({ error: 'scanId must be a positive integer.' });
+        }
+        const row = await getRawAnalysisRow(req.user.id, parsedId);
+        if (!row) {
+            return res.status(404).json({ error: 'Baseline scan record not found for this user.' });
+        }
+        const baseline = extractBaselineFromAnalysisRow(row);
+        return res.json({ status: 'OK', baseline });
+    } catch (error) {
+        return res.status(400).json({ error: error.message || 'Failed to load baseline summary.' });
+    }
 });
 
 async function resolveBaseline(userId, body) {
@@ -111,7 +133,7 @@ router.post('/', authenticateToken, async (req, res) => {
             console.error('[v2Simulations] Failed to persist simulation:', dbErr.message);
             return res.status(500).json({
                 error: 'Simulation computed, but database persistence failed.',
-                details: dbErr.message,
+                ...(process.env.NODE_ENV !== 'production' ? { details: dbErr.message } : {}),
                 simulation,
             });
         }

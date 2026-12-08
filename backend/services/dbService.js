@@ -1,5 +1,10 @@
 // backend/services/dbService.js
 const dbPool = require('../db');
+const {
+    calculateGrade,
+    VERIFIED_GREEN_PROVIDERS,
+    GREEN_WEB_DIRECTORY_URL,
+} = require('./normalizationService');
 
 function parseJsonColumn(value) {
     if (!value) return null;
@@ -14,16 +19,6 @@ function parseJsonColumn(value) {
 function toSafeNumber(value) {
     const parsed = Number(value);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-}
-
-function calculateGrade(score) {
-    if (score >= 95) return 'A+';
-    if (score >= 90) return 'A';
-    if (score >= 80) return 'B';
-    if (score >= 65) return 'C';
-    if (score >= 50) return 'D';
-    if (score >= 35) return 'E';
-    return 'F';
 }
 
 function extractHost(url) {
@@ -88,6 +83,14 @@ function buildLegacyAnalysisPayload(row) {
             HOSTING_INFRASTRUCTURE: {
                 IS_GREEN_PROVIDER: row.is_green_host === 1 || row.is_green_host === true,
                 PROVIDER_SOURCE_CREDIT: 'The Green Web Foundation API',
+                RECOMMENDED_GREEN_PROVIDERS:
+                    row.is_green_host === 1 || row.is_green_host === true
+                        ? []
+                        : VERIFIED_GREEN_PROVIDERS,
+                GREEN_DIRECTORY_URL:
+                    row.is_green_host === 1 || row.is_green_host === true
+                        ? null
+                        : GREEN_WEB_DIRECTORY_URL,
             },
             RECONSTRUCTED_METRICS: {
                 CARBON_EFFICIENCY_SCORE: `${carbonScore}/100`,
@@ -148,6 +151,22 @@ async function ensureHistoryColumns() {
  * Saves a complete carbon analysis record inside an isolated database transaction.
  */
 async function saveAnalysisResult(userId, url, metrics) {
+    const raw = metrics?.rawScrapedData || {};
+    const hasRawBytes = raw.totalBytes != null;
+    const rawTotalBytes = Number(raw.totalBytes);
+    const pageWeightMB = Number(metrics?.pageWeightMB);
+
+    if (
+        (hasRawBytes && (!Number.isFinite(rawTotalBytes) || rawTotalBytes <= 0)) ||
+        !Number.isFinite(pageWeightMB) ||
+        pageWeightMB <= 0
+    ) {
+        const err = new Error('Target URL blocked automated capture or returned 0 bytes.');
+        err.statusCode = 422;
+        err.code = 'EMPTY_CAPTURE';
+        throw err;
+    }
+
     const connection = await dbPool.getConnection();
 
     try {
@@ -256,7 +275,7 @@ async function saveSeoAuditPayload(analysisId, userId, seoPayload) {
 }
 
 async function getAnalysisHistory(userId, limit = 20) {
-    const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 20)));
 
     // ORDER BY primary key (newest id) — same order as created_at but avoids sort-buffer
     // exhaustion on constrained MySQL hosts (e.g. Aiven free tier).
@@ -274,6 +293,11 @@ async function getAnalysisHistory(userId, limit = 20) {
          FROM analysis a
          INNER JOIN websites w ON w.id = a.website_id
          WHERE a.user_id = ?
+           AND a.page_size > 0
+           AND (
+             a.page_size >= 0.001
+             OR (COALESCE(a.image_bytes, 0) + COALESCE(a.script_bytes, 0) + COALESCE(a.style_bytes, 0) + COALESCE(a.font_bytes, 0)) > 0
+           )
          ORDER BY a.id DESC
          LIMIT ${safeLimit}`,
         [userId]

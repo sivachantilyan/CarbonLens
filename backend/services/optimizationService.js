@@ -12,9 +12,16 @@ const vm = require('vm');
 const sharp = require('sharp');
 const { minify: terserMinify } = require('terser');
 const CleanCSS = require('clean-css');
+const AdmZip = require('adm-zip');
+const { optimize: svgoOptimize } = require('svgo');
+const { minify: minifyHtml } = require('html-minifier-terser');
 const { generateControlledTestWebsite } = require('../scripts/generateControlledSite');
 const { analyzeUrlPerformanceOnly } = require('./analysisService');
-const { calculateSustainabilityMetrics } = require('./normalizationService');
+const {
+    calculateSustainabilityMetrics,
+    VERIFIED_GREEN_PROVIDERS,
+    GREEN_WEB_DIRECTORY_URL,
+} = require('./normalizationService');
 
 // Prevent libvips from holding open file locks on Windows during repeated runs
 sharp.cache(false);
@@ -22,6 +29,38 @@ sharp.cache(false);
 const TEST_SITE_ROOT = path.resolve(__dirname, '../../research/test-website');
 const ORIGINAL_DIR = path.join(TEST_SITE_ROOT, 'original');
 const OPTIMIZED_DIR = path.join(TEST_SITE_ROOT, 'optimized');
+const STORAGE_OPTIMIZATIONS_ROOT = path.resolve(__dirname, '../storage/optimizations');
+
+function sanitizeSegment(val, fallback = 'default') {
+    const clean = String(val ?? '').replace(/[^a-zA-Z0-9_-]/g, '');
+    return clean || fallback;
+}
+
+function getIsolatedOptimizedDir(userId, runId) {
+    return path.join(
+        STORAGE_OPTIMIZATIONS_ROOT,
+        sanitizeSegment(userId, 'user'),
+        sanitizeSegment(runId, 'run'),
+        'optimized'
+    );
+}
+
+function getIsolatedOriginalDir(userId, runId) {
+    return path.join(
+        STORAGE_OPTIMIZATIONS_ROOT,
+        sanitizeSegment(userId, 'user'),
+        sanitizeSegment(runId, 'run'),
+        'original'
+    );
+}
+
+function getIsolatedServePath(userId, runId) {
+    return `/controlled-site/runs/${sanitizeSegment(userId, 'user')}/${sanitizeSegment(runId, 'run')}/optimized/`;
+}
+
+function getIsolatedOriginalServePath(userId, runId) {
+    return `/controlled-site/runs/${sanitizeSegment(userId, 'user')}/${sanitizeSegment(runId, 'run')}/original/`;
+}
 
 function pctReduction(origBytes, optBytes) {
     if (origBytes === null || origBytes === undefined || origBytes <= 0) return null;
@@ -41,10 +80,10 @@ function walkFiles(dir, baseDir = dir) {
             const rel = path.relative(baseDir, full).replace(/\\/g, '/');
             const ext = path.extname(entry.name).toLowerCase();
             let category = 'other';
-            if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif'].includes(ext)) category = 'image';
+            if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.svg'].includes(ext)) category = 'image';
             else if (['.js', '.mjs'].includes(ext)) category = 'javascript';
             else if (ext === '.css') category = 'css';
-            else if (ext === '.html') category = 'html';
+            else if (ext === '.html' || ext === '.htm') category = 'html';
 
             results.push({
                 relativePath: rel,
@@ -186,10 +225,18 @@ async function ensureOriginalBaselineExists() {
     }
 }
 
-async function getControlledSiteStatus() {
+async function getControlledSiteStatus(options = {}) {
     await ensureOriginalBaselineExists();
+    const hasIsolated = options?.userId != null && options?.runId != null;
+    const isolatedDir = hasIsolated ? getIsolatedOptimizedDir(options.userId, options.runId) : null;
+    const useIsolated = Boolean(isolatedDir && fs.existsSync(path.join(isolatedDir, 'index.html')));
+    const targetOptimizedDir = useIsolated ? isolatedDir : OPTIMIZED_DIR;
+    const optimizedServePath = useIsolated
+        ? getIsolatedServePath(options.userId, options.runId)
+        : '/controlled-site/optimized/';
+
     const original = summarizeDirectory(ORIGINAL_DIR);
-    const optimized = summarizeDirectory(OPTIMIZED_DIR);
+    const optimized = summarizeDirectory(targetOptimizedDir);
     const comparison = buildFilesystemComparison(original.totals, optimized.totals, optimized.exists);
 
     return {
@@ -198,9 +245,12 @@ async function getControlledSiteStatus() {
         measurementType: 'MEASURED',
         measurementTimestamp: new Date().toISOString(),
         originalPath: 'research/test-website/original',
-        optimizedPath: 'research/test-website/optimized',
+        optimizedPath: useIsolated
+            ? `backend/storage/optimizations/${sanitizeSegment(options.userId)}/${sanitizeSegment(options.runId)}/optimized`
+            : 'research/test-website/optimized',
         originalServePath: '/controlled-site/original/',
-        optimizedServePath: '/controlled-site/optimized/',
+        optimizedServePath,
+        isolatedRunId: useIsolated ? Number(options.runId) : null,
         original,
         optimized,
         comparison,
@@ -677,21 +727,29 @@ async function runControlledOptimization(options = {}) {
             errors.push(...stagingCheck.errors);
         }
 
-        // 6. SAFE PUBLISH TO OPTIMIZED_DIR (only if staged verification passed; never rmdir OPTIMIZED_DIR)
+        // 6. SAFE PUBLISH TO TARGET OPTIMIZED DIR (isolated per user/run when userId & runId are provided)
+        const hasIsolatedTarget = options?.userId != null && options?.runId != null;
+        const targetOptimizedDir = hasIsolatedTarget
+            ? getIsolatedOptimizedDir(options.userId, options.runId)
+            : OPTIMIZED_DIR;
+        const optimizedServePath = hasIsolatedTarget
+            ? getIsolatedServePath(options.userId, options.runId)
+            : '/controlled-site/optimized/';
+
         if (stagingCheck.verified) {
             try {
-                await syncStagingToOptimized(stagingDir, OPTIMIZED_DIR);
+                await syncStagingToOptimized(stagingDir, targetOptimizedDir);
             } catch (syncErr) {
                 errors.push({
                     category: 'publish',
-                    file: 'research/test-website/optimized',
+                    file: targetOptimizedDir,
                     message: `Publish error: ${syncErr.message}`,
                 });
             }
         }
 
         // 7. RECALCULATE FROM LIVE FILESYSTEM (never from stored historical runs)
-        const optimizedAfter = summarizeDirectory(OPTIMIZED_DIR);
+        const optimizedAfter = summarizeDirectory(targetOptimizedDir);
         const originalAfterCheck = summarizeDirectory(ORIGINAL_DIR);
 
         const originalPreserved =
@@ -768,7 +826,8 @@ async function runControlledOptimization(options = {}) {
             operations,
             errors,
             originalServePath: '/controlled-site/original/',
-            optimizedServePath: '/controlled-site/optimized/',
+            optimizedServePath,
+            isolatedOutputDir: hasIsolatedTarget ? targetOptimizedDir : null,
         };
     } finally {
         try {
@@ -785,7 +844,13 @@ async function runControlledOptimization(options = {}) {
  * Measures real browser transfer & timing via Playwright on both controlled website versions
  * and separates MEASURED browser telemetry from CALCULATED energy/CO2 estimates.
  */
-async function measureControlledSitesInBrowser({ originalUrl, optimizedUrl }) {
+async function measureControlledSitesInBrowser({
+    originalUrl,
+    optimizedUrl,
+    originalDir = null,
+    optimizedDir = null,
+    controlledAuthToken = null,
+}) {
     await ensureOriginalBaselineExists();
     const scanOpts = {
         viewport: { width: 1280, height: 720 },
@@ -793,6 +858,8 @@ async function measureControlledSitesInBrowser({ originalUrl, optimizedUrl }) {
         settleMs: 600,
         disableCache: true,
         captureAssetDetails: true,
+        allowControlledLocal: true,
+        controlledAuthToken,
     };
 
     async function measureSingle(url) {
@@ -838,29 +905,32 @@ async function measureControlledSitesInBrowser({ originalUrl, optimizedUrl }) {
         };
     }
 
-    const original = await measureSingle(originalUrl);
-    const hasOptimized = fs.existsSync(path.join(OPTIMIZED_DIR, 'index.html'));
+    const targetOrigDir = originalDir || ORIGINAL_DIR;
+    const hasOriginal = fs.existsSync(path.join(targetOrigDir, 'index.html'));
+    const original = hasOriginal ? await measureSingle(originalUrl) : null;
+    const targetDir = optimizedDir || OPTIMIZED_DIR;
+    const hasOptimized = fs.existsSync(path.join(targetDir, 'index.html'));
     const optimized = hasOptimized ? await measureSingle(optimizedUrl) : null;
 
-    const comparison = optimized
+    const comparison = original && optimized
         ? {
-              transferredBytesSaved: original.measuredBrowser.totalBytes - optimized.measuredBrowser.totalBytes,
-              transferredReductionPct: pctReduction(
-                  original.measuredBrowser.totalBytes,
-                  optimized.measuredBrowser.totalBytes
-              ),
-              requestsSaved: original.measuredBrowser.totalRequests - optimized.measuredBrowser.totalRequests,
-              energySavedKWh: Number(
-                  (original.calculatedEstimates.energyUsedKWh - optimized.calculatedEstimates.energyUsedKWh).toFixed(8)
-              ),
-              co2SavedGrams: Number(
-                  (
-                      original.calculatedEstimates.co2EstimateGramsPrecise -
-                      optimized.calculatedEstimates.co2EstimateGramsPrecise
-                  ).toFixed(6)
-              ),
-              scoreDelta: optimized.calculatedEstimates.carbonScore - original.calculatedEstimates.carbonScore,
-          }
+            transferredBytesSaved: original.measuredBrowser.totalBytes - optimized.measuredBrowser.totalBytes,
+            transferredReductionPct: pctReduction(
+                original.measuredBrowser.totalBytes,
+                optimized.measuredBrowser.totalBytes
+            ),
+            requestsSaved: original.measuredBrowser.totalRequests - optimized.measuredBrowser.totalRequests,
+            energySavedKWh: Number(
+                (original.calculatedEstimates.energyUsedKWh - optimized.calculatedEstimates.energyUsedKWh).toFixed(8)
+            ),
+            co2SavedGrams: Number(
+                (
+                    original.calculatedEstimates.co2EstimateGramsPrecise -
+                    optimized.calculatedEstimates.co2EstimateGramsPrecise
+                ).toFixed(6)
+            ),
+            scoreDelta: optimized.calculatedEstimates.carbonScore - original.calculatedEstimates.carbonScore,
+        }
         : null;
 
     return {
@@ -872,9 +942,761 @@ async function measureControlledSitesInBrowser({ originalUrl, optimizedUrl }) {
     };
 }
 
+const BLOCKED_EXECUTABLE_EXTS = new Set([
+    '.exe', '.bat', '.cmd', '.sh', '.ps1', '.dll', '.msi', '.vbs', '.scr', '.com', '.jar',
+]);
+
+function createBadRequestError(message) {
+    const err = new Error(message);
+    err.statusCode = 400;
+    return err;
+}
+
+function moveDirectoryContentsUp(srcDir, destDir) {
+    for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+        const srcPath = path.join(srcDir, entry.name);
+        const destPath = path.join(destDir, entry.name);
+        if (entry.isDirectory()) {
+            fs.mkdirSync(destPath, { recursive: true });
+            moveDirectoryContentsUp(srcPath, destPath);
+        } else {
+            fs.mkdirSync(path.dirname(destPath), { recursive: true });
+            fs.renameSync(srcPath, destPath);
+        }
+    }
+}
+
+function stripHtmlTags(str) {
+    return String(str || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function inspectHtmlSeoSnapshot(htmlString) {
+    const html = String(htmlString || '');
+    const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+    const title = titleMatch ? stripHtmlTags(titleMatch[1]) : '';
+
+    const metaDescMatch =
+        html.match(/<meta\b[^>]*name\s*=\s*["']description["'][^>]*content\s*=\s*["']([\s\S]*?)["'][^>]*>/i) ||
+        html.match(/<meta\b[^>]*content\s*=\s*["']([\s\S]*?)["'][^>]*name\s*=\s*["']description["'][^>]*>/i);
+    const metaDescription = metaDescMatch ? stripHtmlTags(metaDescMatch[1]) : '';
+
+    const h1Count = (html.match(/<h1\b/gi) || []).length;
+    const h2Count = (html.match(/<h2\b/gi) || []).length;
+    const h3Count = (html.match(/<h3\b/gi) || []).length;
+
+    const imgTags = html.match(/<img\b[^>]*>/gi) || [];
+    const totalImages = imgTags.length;
+    let missingAltCount = 0;
+    let lazyLoadedImages = 0;
+    for (const tag of imgTags) {
+        if (!/\balt\s*=\s*(?:"[^"]+"|'[^']+'|[^\s>]+)/i.test(tag)) {
+            missingAltCount += 1;
+        }
+        if (/\bloading\s*=\s*["']?lazy["']?/i.test(tag)) {
+            lazyLoadedImages += 1;
+        }
+    }
+
+    const hasViewportMeta = /<meta\b[^>]*name\s*=\s*["']viewport["'][^>]*>/i.test(html);
+    const accessibilityScorePercentage =
+        totalImages > 0
+            ? Math.round(((totalImages - missingAltCount) / totalImages) * 100)
+            : 100;
+
+    return {
+        title,
+        titleLength: title.length,
+        metaDescription,
+        metaDescriptionLength: metaDescription.length,
+        h1Count,
+        h2Count,
+        h3Count,
+        headingStatus: h1Count === 1 ? 'Healthy (Single H1)' : h1Count === 0 ? 'Missing H1' : 'Multiple H1 tags',
+        totalImages,
+        missingAltCount,
+        lazyLoadedImages,
+        accessibilityScorePercentage,
+        hasViewportMeta,
+    };
+}
+
+function buildZipDashboardAudit({
+    runId,
+    originalFilename,
+    origSummary,
+    optSummary,
+    beforeSwd,
+    afterSwd,
+    beforeSeo,
+    afterSeo,
+    hasRobotsTxt,
+    hasSitemapXml,
+    fileBreakdown,
+    browserTelemetry,
+    originalServePath,
+    optimizedServePath,
+    totalReductionPct,
+}) {
+    const origT = origSummary.totals;
+    const optT = optSummary.totals;
+    const bytesToMbStr = (b) => (Number(b || 0) / (1024 * 1024)).toFixed(2);
+    const origBrowser = browserTelemetry?.original?.measuredBrowser || null;
+
+    const recommendations = [];
+    if (origT.imageBytes > optT.imageBytes) {
+        recommendations.push({
+            impact: 'HIGH',
+            category: 'image',
+            title: 'Serve Compressed WebP / Optimized Images',
+            description: `Archive image assets were reduced from ${(origT.imageBytes / 1024).toFixed(1)} KB to ${(optT.imageBytes / 1024).toFixed(1)} KB. Deploy the optimized images from the downloadable bundle.`,
+        });
+    }
+    if (origT.javascriptBytes > optT.javascriptBytes) {
+        recommendations.push({
+            impact: 'HIGH',
+            category: 'script',
+            title: 'Minify Production JavaScript Bundles',
+            description: `Terser minification trimmed JavaScript payload from ${(origT.javascriptBytes / 1024).toFixed(1)} KB to ${(optT.javascriptBytes / 1024).toFixed(1)} KB across ${origT.javascriptCount} script file(s).`,
+        });
+    }
+    if (origT.cssBytes > optT.cssBytes) {
+        recommendations.push({
+            impact: 'MEDIUM',
+            category: 'stylesheet',
+            title: 'Minify Stylesheets',
+            description: `CleanCSS reduced CSS weight from ${(origT.cssBytes / 1024).toFixed(1)} KB to ${(optT.cssBytes / 1024).toFixed(1)} KB.`,
+        });
+    }
+    if (afterSeo.lazyLoadedImages > beforeSeo.lazyLoadedImages) {
+        recommendations.push({
+            impact: 'MEDIUM',
+            category: 'image',
+            title: 'Lazy-Load Below-the-Fold Images',
+            description: `Added loading="lazy" to ${afterSeo.lazyLoadedImages - beforeSeo.lazyLoadedImages} image tag(s) in index.html to defer off-screen downloads.`,
+        });
+    }
+    recommendations.push({
+        impact: 'MEDIUM',
+        category: 'Hosting',
+        title: 'Deploy on Verified Green Web Hosting',
+        description: `Standard Grid intensity (442 gCO2/kWh) was used for baseline scoring. Deploying the optimized archive on a verified green host (312 gCO2/kWh) cuts grid carbon intensity by ~29%.`,
+    });
+
+    const seoRecommendations = [];
+    if (!beforeSeo.title) {
+        seoRecommendations.push({
+            impact: 'HIGH',
+            category: 'Meta & Head',
+            title: 'Add a Descriptive <title> Tag in index.html',
+            description: 'No <title> element was detected inside index.html. Search engines and social previews require a concise, unique title.',
+        });
+    }
+    if (!beforeSeo.metaDescription) {
+        seoRecommendations.push({
+            impact: 'MEDIUM',
+            category: 'Meta & Head',
+            title: 'Add a Meta Description Tag',
+            description: 'Include <meta name="description" content="..."> in <head> to improve search snippet click-through rates.',
+        });
+    }
+    if (beforeSeo.missingAltCount > 0) {
+        seoRecommendations.push({
+            impact: 'HIGH',
+            category: 'Accessibility & SEO',
+            title: 'Add Missing Image Alt Attributes',
+            description: `${beforeSeo.missingAltCount} of ${beforeSeo.totalImages} <img> tag(s) in index.html are missing non-empty alt descriptions.`,
+        });
+    }
+
+    const analysis = {
+        SESSION_STATUS: 'PERFORMANCE_ANALYSIS_COMPLETED',
+        TARGET_HOST: originalFilename,
+        TIMESTAMP_EPOCH: Date.now(),
+        DATABASE_RECORD_ID: `ZIP-${runId}`,
+        IS_ZIP_AUDIT: true,
+        AI_METRICS_INPUT: {
+            rawScrapedData: {
+                totalBytes: origT.totalBytes,
+                imageBytes: origT.imageBytes,
+                scriptBytes: origT.javascriptBytes,
+                styleBytes: origT.cssBytes,
+                fontBytes: 0,
+                otherBytes: origT.htmlAndOtherBytes,
+                totalRequests: origT.totalFiles,
+                thirdPartyRequests: 0,
+                imageCount: origT.imageCount,
+                scriptCount: origT.javascriptCount,
+                styleCount: origT.cssCount,
+                fontCount: 0,
+            },
+            display: {
+                imagesMB: bytesToMbStr(origT.imageBytes),
+                scriptsMB: bytesToMbStr(origT.javascriptBytes),
+                stylesMB: bytesToMbStr(origT.cssBytes),
+                fontsMB: '0.00',
+                imageCount: origT.imageCount,
+                scriptCount: origT.javascriptCount,
+                styleCount: origT.cssCount,
+                fontCount: 0,
+                totalRequests: origT.totalFiles,
+                thirdPartyRequests: 0,
+            },
+            carbonScore: beforeSwd.carbonScore,
+            pageWeightMB: beforeSwd.pageWeightMB,
+            co2EstimateGrams: beforeSwd.co2EstimateGrams,
+        },
+        PHASE_1_RAW_SOCKET_INTERCEPTION: {
+            STATUS: 'ZIP_ARCHIVE_AUDITED',
+            INTERCEPTED_TRAFFIC: {
+                TOTAL_NETWORK_REQUESTS_LOGGED: origT.totalFiles,
+                FOREIGN_THIRD_PARTY_INJECTIONS: 0,
+            },
+            EXTRACTED_PAYLOAD_SIGNATURES: [
+                { CLASSIFICATION: 'BINARY_IMAGES', COUNT: origT.imageCount, RAW_WEIGHT: `${bytesToMbStr(origT.imageBytes)} MB` },
+                { CLASSIFICATION: 'CLIENT_JS_SCRIPTS', COUNT: origT.javascriptCount, RAW_WEIGHT: `${bytesToMbStr(origT.javascriptBytes)} MB` },
+                { CLASSIFICATION: 'COMPRESSED_STYLES', COUNT: origT.cssCount, RAW_WEIGHT: `${bytesToMbStr(origT.cssBytes)} MB` },
+                { CLASSIFICATION: 'EMBEDDED_FONTS', COUNT: 0, RAW_WEIGHT: '0.00 MB' },
+            ],
+            TOP_HEAVY_ASSETS: fileBreakdown.slice(0, 3).map((item) => ({
+                url: item.path,
+                filename: item.path,
+                resourceType: item.category,
+                bytes: item.originalBytes,
+            })),
+        },
+        PHASE_2_ENVIRONMENTAL_RECONSTRUCTION: {
+            STATUS: 'CALCULATION_MATRIX_ENGAGED',
+            TOTAL_TRANSMITTED_WEIGHT: `${beforeSwd.pageWeightMB.toFixed(2)} MB`,
+            HOSTING_INFRASTRUCTURE: {
+                IS_GREEN_PROVIDER: false,
+                PROVIDER_SOURCE_CREDIT: 'Local ZIP Archive Baseline (Standard Grid 442 gCO2/kWh)',
+                RECOMMENDED_GREEN_PROVIDERS: VERIFIED_GREEN_PROVIDERS,
+                GREEN_DIRECTORY_URL: GREEN_WEB_DIRECTORY_URL,
+            },
+            RECONSTRUCTED_METRICS: {
+                CARBON_EFFICIENCY_SCORE: `${beforeSwd.carbonScore}/100`,
+                SUSTAINABILITY_GRADE: beforeSwd.grade,
+                ESTIMATED_ENERGY_KWH: beforeSwd.energyUsedKWh,
+                CO2_ESTIMATE_GRAMS: beforeSwd.co2EstimateGrams,
+            },
+        },
+        PHASE_3_SPEED_METRICS_TRANSCRIPT: {
+            STATUS: origBrowser ? 'TIMING_API_EXTRACTED' : 'LOCAL_ZIP_ARCHIVE',
+            METRICS: origBrowser
+                ? {
+                    SERVER_RESPONSE_LAG_TTFB: `${origBrowser.timeToFirstByteMs} ms`,
+                    DOM_STRUCTURAL_READINESS: `${origBrowser.domContentLoadedMs} ms`,
+                    TOTAL_VISUAL_RENDER_TIME: `${origBrowser.pageLoadTimeMs} ms`,
+                    ESTIMATED_4G_DOWNLOAD_DELAY: `${Math.round(((origT.totalBytes / 3276800) * 1000) + 40)} ms`,
+                }
+                : {
+                    SERVER_RESPONSE_LAG_TTFB: 'Local archive',
+                    DOM_STRUCTURAL_READINESS: 'Local archive',
+                    TOTAL_VISUAL_RENDER_TIME: 'Local archive',
+                    ESTIMATED_4G_DOWNLOAD_DELAY: `${Math.round(((origT.totalBytes / 3276800) * 1000) + 40)} ms`,
+                },
+        },
+        AI_SUSTAINABILITY_OPTIMIZATIONS: recommendations,
+        ZIP_OPTIMIZATION_COMPARISON: {
+            runId,
+            totalReductionPct,
+            originalServePath,
+            optimizedServePath,
+            before: beforeSwd,
+            after: afterSwd,
+        },
+        SYSTEM_INTEGRITY_NOTICE: `Audited and compressed local .zip bundle (${originalFilename}). Original archive achieved ${beforeSwd.carbonScore}/100 (Grade ${beforeSwd.grade}); optimized build improved to ${afterSwd.carbonScore}/100 (Grade ${afterSwd.grade}) with ${totalReductionPct}% size reduction.`,
+    };
+
+    const seo = {
+        SESSION_STATUS: 'SEO_AUDIT_COMPLETED',
+        DATABASE_RECORD_ID: `ZIP-${runId}`,
+        SEO_METRICS_REPORT: {
+            title: beforeSeo.title,
+            titleLength: beforeSeo.titleLength,
+            metaDescription: beforeSeo.metaDescription,
+            metaDescriptionLength: beforeSeo.metaDescriptionLength,
+            canonicalUrl: null,
+            isMobileOptimized: beforeSeo.hasViewportMeta,
+            semantics: {
+                headings: {
+                    h1Count: beforeSeo.h1Count,
+                    h2Count: beforeSeo.h2Count,
+                    h3Count: beforeSeo.h3Count,
+                    status: beforeSeo.headingStatus,
+                },
+                images: {
+                    totalImages: beforeSeo.totalImages,
+                    missingAltCount: beforeSeo.missingAltCount,
+                    accessibilityScorePercentage: beforeSeo.accessibilityScorePercentage,
+                },
+            },
+            crawlerConfigurations: {
+                robotsTxt: { found: hasRobotsTxt, present: hasRobotsTxt },
+                sitemapXml: { found: hasSitemapXml, present: hasSitemapXml },
+            },
+            keywords: [],
+            legalCompliance: {},
+            socialGraph: {},
+            socialLinks: {},
+        },
+        AI_STRUCTURAL_OPTIMIZATIONS: seoRecommendations,
+        AI_STRUCTURAL_METADATA: { source: 'zip_html_inspector', fallbackReason: null },
+    };
+
+    return { analysis, seo };
+}
+
+/**
+ * Safely extracts an uploaded website ZIP into an isolated per-user, per-run original/ directory,
+ * optimizes images/HTML/CSS/JS into optimized/, and computes exact byte-level savings.
+ */
+function findEntryHtmlName(dirPath) {
+    for (const candidate of ['index.html', 'index.htm']) {
+        const full = path.join(dirPath, candidate);
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+            return candidate;
+        }
+    }
+    return null;
+}
+
+function inflateZipEntryBounded(entry, maxBytes) {
+    const method = Number(entry.header?.method ?? 0);
+    const compressed = entry.getCompressedData();
+    if (!Buffer.isBuffer(compressed)) {
+        throw createBadRequestError(`Unable to read ZIP entry payload (${entry.entryName}).`);
+    }
+    if (method === 0) {
+        if (compressed.length > maxBytes) {
+            throw createBadRequestError('Uncompressed archive size exceeds 100 MB safety limit.');
+        }
+        return compressed;
+    }
+    if (method === 8) {
+        try {
+            return zlib.inflateRawSync(compressed, { maxOutputLength: Math.max(1, maxBytes) });
+        } catch (err) {
+            if (
+                err?.code === 'ERR_BUFFER_TOO_LARGE' ||
+                /Cannot create a Buffer larger than|output length/i.test(err?.message || '')
+            ) {
+                throw createBadRequestError('Uncompressed archive size exceeds 100 MB safety limit.');
+            }
+            throw createBadRequestError(`Invalid compressed entry in ZIP archive (${entry.entryName}).`);
+        }
+    }
+    throw createBadRequestError(`Unsupported ZIP compression method (${method}) for ${entry.entryName}.`);
+}
+
+async function optimizeUploadedZip({ userId, runId, zipBuffer = null, zipFilePath = null, originalFilename = 'website.zip' }) {
+    if (!zipFilePath && (!Buffer.isBuffer(zipBuffer) || zipBuffer.length === 0)) {
+        throw createBadRequestError('Uploaded ZIP file is empty.');
+    }
+
+    let zip;
+    try {
+        zip = new AdmZip(zipFilePath || zipBuffer);
+    } catch {
+        throw createBadRequestError('Invalid or corrupted ZIP archive.');
+    }
+
+    const entries = zip.getEntries();
+    const MAX_FILES = 1000;
+    const MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
+    if (entries.length === 0) {
+        throw createBadRequestError('Uploaded ZIP archive contains no files.');
+    }
+    if (entries.length > MAX_FILES) {
+        throw createBadRequestError(`ZIP archive exceeds maximum file count (${MAX_FILES}).`);
+    }
+
+    const originalDir = getIsolatedOriginalDir(userId, runId);
+    const optimizedDir = getIsolatedOptimizedDir(userId, runId);
+    const runRootDir = path.dirname(originalDir);
+    const resolvedOriginalRoot = path.resolve(originalDir);
+    let declaredUncompressed = 0;
+    let totalUncompressed = 0;
+    const plannedEntries = [];
+
+    for (const entry of entries) {
+        const rawName = String(entry.entryName || '').replace(/\\/g, '/');
+        if (!rawName || rawName.startsWith('__MACOSX/')) continue;
+        if (rawName.includes('\0')) {
+            throw createBadRequestError('Null byte detected in ZIP entry path.');
+        }
+
+        // Reject Unix symlinks (mode 0120000 in upper 16 bits of external attr)
+        const unixMode = (entry.header?.attr >>> 16) & 0o170000;
+        if (unixMode === 0o120000) {
+            throw createBadRequestError(`Symbolic links are not permitted in ZIP archives (${rawName}).`);
+        }
+
+        if (rawName.startsWith('/') || /^[a-zA-Z]:/.test(rawName) || rawName.split('/').includes('..')) {
+            throw createBadRequestError(`Unsafe path detected in ZIP archive (${rawName}).`);
+        }
+
+        const destPath = path.resolve(resolvedOriginalRoot, rawName);
+        if (destPath !== resolvedOriginalRoot && !destPath.startsWith(resolvedOriginalRoot + path.sep)) {
+            throw createBadRequestError(`Zip-Slip path traversal detected (${rawName}).`);
+        }
+
+        if (entry.isDirectory) {
+            plannedEntries.push({ isDirectory: true, destPath, entry: null });
+            continue;
+        }
+
+        const ext = path.extname(rawName).toLowerCase();
+        if (BLOCKED_EXECUTABLE_EXTS.has(ext)) {
+            throw createBadRequestError(`Executable file type "${ext}" is not permitted (${rawName}).`);
+        }
+
+        const declaredSize = Number(entry.header?.size || 0);
+        if (declaredSize > MAX_UNCOMPRESSED_BYTES || declaredUncompressed + declaredSize > MAX_UNCOMPRESSED_BYTES) {
+            throw createBadRequestError('Uncompressed archive header size exceeds 100 MB safety limit.');
+        }
+        declaredUncompressed += Math.max(0, declaredSize);
+        plannedEntries.push({ isDirectory: false, destPath, entry });
+    }
+
+    fs.mkdirSync(originalDir, { recursive: true });
+    fs.mkdirSync(optimizedDir, { recursive: true });
+
+    let entryHtmlName = null;
+    try {
+        for (const item of plannedEntries) {
+            if (item.isDirectory) {
+                fs.mkdirSync(item.destPath, { recursive: true });
+                continue;
+            }
+            const remaining = MAX_UNCOMPRESSED_BYTES - totalUncompressed;
+            if (remaining <= 0) {
+                throw createBadRequestError('Uncompressed archive size exceeds 100 MB safety limit.');
+            }
+            const data = inflateZipEntryBounded(item.entry, remaining);
+            totalUncompressed += data.length;
+            if (totalUncompressed > MAX_UNCOMPRESSED_BYTES) {
+                throw createBadRequestError('Uncompressed archive size exceeds 100 MB safety limit.');
+            }
+            fs.mkdirSync(path.dirname(item.destPath), { recursive: true });
+            fs.writeFileSync(item.destPath, data);
+        }
+
+        // Locate root index.html/index.htm (or unwrap single top-level wrapper folder)
+        entryHtmlName = findEntryHtmlName(originalDir);
+        if (!entryHtmlName) {
+            const topEntries = fs.readdirSync(originalDir, { withFileTypes: true }).filter((e) => e.name !== '__MACOSX');
+            const dirs = topEntries.filter((e) => e.isDirectory());
+            if (dirs.length === 1 && topEntries.length === 1) {
+                const wrapperDir = path.join(originalDir, dirs[0].name);
+                if (findEntryHtmlName(wrapperDir)) {
+                    moveDirectoryContentsUp(wrapperDir, originalDir);
+                    fs.rmSync(wrapperDir, { recursive: true, force: true });
+                    entryHtmlName = findEntryHtmlName(originalDir);
+                }
+            }
+        }
+
+        if (!entryHtmlName) {
+            throw createBadRequestError(
+                'No index.html or index.htm file found at the root of the ZIP archive (or inside a single top-level folder).'
+            );
+        }
+
+        const startedAt = new Date().toISOString();
+        const originalFiles = walkFiles(originalDir);
+        const operations = [];
+        const errors = [];
+        const fileBreakdown = [];
+        const cleanCss = new CleanCSS({ level: 2 });
+
+        for (const file of originalFiles) {
+            const destPath = path.join(optimizedDir, file.relativePath);
+            fs.mkdirSync(path.dirname(destPath), { recursive: true });
+            const origBuf = fs.readFileSync(file.fullPath);
+            let outBuf = origBuf;
+            let action = 'copied';
+
+            try {
+                if (file.ext === '.svg') {
+                    const svgStr = origBuf.toString('utf8');
+                    const optimizedSvg = svgoOptimize(svgStr, { multipass: true });
+                    const candidate = Buffer.from(optimizedSvg.data || svgStr, 'utf8');
+                    if (candidate.length < origBuf.length) outBuf = candidate;
+                    action = 'svgo_optimize';
+                } else if (file.ext === '.png') {
+                    const candidate = await sharp(origBuf)
+                        .png({ compressionLevel: 9, palette: true, quality: 80 })
+                        .toBuffer();
+                    if (candidate.length < origBuf.length) outBuf = candidate;
+                    action = 'sharp_png';
+                } else if (file.ext === '.jpg' || file.ext === '.jpeg') {
+                    const candidate = await sharp(origBuf).jpeg({ quality: 78, mozjpeg: true }).toBuffer();
+                    if (candidate.length < origBuf.length) outBuf = candidate;
+                    action = 'sharp_jpeg';
+                } else if (file.ext === '.webp') {
+                    const candidate = await sharp(origBuf).webp({ quality: 78 }).toBuffer();
+                    if (candidate.length < origBuf.length) outBuf = candidate;
+                    action = 'sharp_webp';
+                } else if (file.ext === '.html' || file.ext === '.htm') {
+                    let html = origBuf.toString('utf8');
+                    let imgIndex = 0;
+                    html = html.replace(/(<img\b[^>]*?)(\s*\/?>)/gi, (match, openPart, closePart) => {
+                        imgIndex += 1;
+                        if (imgIndex === 1 || /\bloading\s*=/i.test(openPart)) return match;
+                        return `${openPart} loading="lazy"${closePart}`;
+                    });
+                    try {
+                        const minified = await minifyHtml(html, {
+                            collapseWhitespace: true,
+                            removeComments: true,
+                            minifyCSS: true,
+                            minifyJS: true,
+                        });
+                        const candidate = Buffer.from(minified, 'utf8');
+                        if (candidate.length < origBuf.length) outBuf = candidate;
+                    } catch {
+                        const candidate = Buffer.from(html, 'utf8');
+                        if (candidate.length < origBuf.length) outBuf = candidate;
+                    }
+                    action = 'html_minify_lazy';
+                } else if (file.ext === '.css') {
+                    const cssStr = origBuf.toString('utf8');
+                    const result = cleanCss.minify(cssStr);
+                    if (!result.errors?.length && typeof result.styles === 'string') {
+                        const candidate = Buffer.from(result.styles, 'utf8');
+                        if (candidate.length < origBuf.length) outBuf = candidate;
+                    }
+                    action = 'clean_css';
+                } else if (file.ext === '.js' || file.ext === '.mjs') {
+                    const jsStr = origBuf.toString('utf8');
+                    try {
+                        const result = await terserMinify(jsStr, { compress: true, mangle: true });
+                        if (result.code) {
+                            const candidate = Buffer.from(result.code, 'utf8');
+                            if (candidate.length < origBuf.length) outBuf = candidate;
+                        }
+                        action = 'terser_minify';
+                    } catch (terserErr) {
+                        errors.push({ category: file.category, file: file.relativePath, message: `JS minification skipped (${terserErr.message})` });
+                        outBuf = origBuf;
+                        action = 'terser_fallback_copy';
+                    }
+                }
+            } catch (optErr) {
+                errors.push({ category: file.category, file: file.relativePath, message: optErr.message });
+                outBuf = origBuf;
+                action = 'fallback_copy';
+            }
+
+            fs.writeFileSync(destPath, outBuf);
+            const saved = origBuf.length - outBuf.length;
+            operations.push({
+                category: file.category,
+                file: file.relativePath,
+                action,
+                status: action.endsWith('fallback_copy') ? 'FALLBACK' : 'SUCCESS',
+                originalBytes: origBuf.length,
+                optimizedBytes: outBuf.length,
+                bytesSaved: saved,
+                reductionPct: pctReduction(origBuf.length, outBuf.length),
+            });
+            fileBreakdown.push({
+                path: file.relativePath,
+                relativePath: file.relativePath,
+                type: file.category,
+                category: file.category,
+                action,
+                originalBytes: origBuf.length,
+                optimizedBytes: outBuf.length,
+                bytesSaved: saved,
+                reductionPercent: pctReduction(origBuf.length, outBuf.length),
+            });
+        }
+
+        fileBreakdown.sort((a, b) => b.bytesSaved - a.bytesSaved);
+
+        const origSummary = summarizeDirectory(originalDir);
+        const optSummary = summarizeDirectory(optimizedDir);
+        const totalOriginalBytes = origSummary.totals.totalBytes;
+        const totalOptimizedBytes = optSummary.totals.totalBytes;
+        if (!(totalOriginalBytes > 0)) {
+            fs.rmSync(runRootDir, { recursive: true, force: true });
+            throw createBadRequestError('Uploaded ZIP contains only empty (0-byte) files.');
+        }
+        const totalBytesSaved = totalOriginalBytes - totalOptimizedBytes;
+        const totalReductionPct = pctReduction(totalOriginalBytes, totalOptimizedBytes);
+
+        const beforeSwd = calculateSustainabilityMetrics({
+            totalBytes: totalOriginalBytes,
+            isGreenHost: false,
+        });
+        const afterSwd = calculateSustainabilityMetrics({
+            totalBytes: totalOptimizedBytes,
+            isGreenHost: false,
+        });
+
+        const origEntryPath = path.join(originalDir, entryHtmlName);
+        const optEntryPath = path.join(optimizedDir, entryHtmlName);
+        const origHtml = fs.readFileSync(origEntryPath, 'utf8');
+        const optHtml =
+            fs.existsSync(optEntryPath) && fs.statSync(optEntryPath).isFile()
+                ? fs.readFileSync(optEntryPath, 'utf8')
+                : origHtml;
+        const beforeSeo = inspectHtmlSeoSnapshot(origHtml);
+        const afterSeo = inspectHtmlSeoSnapshot(optHtml);
+        const hasRobotsTxt = fs.existsSync(path.join(originalDir, 'robots.txt'));
+        const hasSitemapXml = fs.existsSync(path.join(originalDir, 'sitemap.xml'));
+
+        const catStats = (oBytes, nBytes, oCount, nCount) => ({
+            originalBytes: oBytes,
+            optimizedBytes: nBytes,
+            bytesSaved: oBytes - nBytes,
+            reductionPct: pctReduction(oBytes, nBytes),
+            originalCount: oCount,
+            optimizedCount: nCount,
+        });
+
+        const beforeCategories = {
+            images: { bytes: origSummary.totals.imageBytes, count: origSummary.totals.imageCount },
+            javascript: { bytes: origSummary.totals.javascriptBytes, count: origSummary.totals.javascriptCount },
+            css: { bytes: origSummary.totals.cssBytes, count: origSummary.totals.cssCount },
+            html: { bytes: origSummary.totals.htmlBytes, count: origSummary.totals.htmlCount },
+            htmlAndOther: { bytes: origSummary.totals.htmlAndOtherBytes, count: origSummary.totals.htmlAndOtherCount },
+        };
+        const afterCategories = {
+            images: { bytes: optSummary.totals.imageBytes, count: optSummary.totals.imageCount },
+            javascript: { bytes: optSummary.totals.javascriptBytes, count: optSummary.totals.javascriptCount },
+            css: { bytes: optSummary.totals.cssBytes, count: optSummary.totals.cssCount },
+            html: { bytes: optSummary.totals.htmlBytes, count: optSummary.totals.htmlCount },
+            htmlAndOther: { bytes: optSummary.totals.htmlAndOtherBytes, count: optSummary.totals.htmlAndOtherCount },
+        };
+
+        const beforeAudit = {
+            ...beforeSwd,
+            totalRequests: origSummary.totals.totalFiles,
+            byCategory: beforeCategories,
+            seo: beforeSeo,
+            hasRobotsTxt,
+            hasSitemapXml,
+        };
+        const afterAudit = {
+            ...afterSwd,
+            totalRequests: optSummary.totals.totalFiles,
+            byCategory: afterCategories,
+            seo: afterSeo,
+            hasRobotsTxt,
+            hasSitemapXml,
+        };
+
+        const originalServePath = `${getIsolatedOriginalServePath(userId, runId)}${entryHtmlName}`;
+        const optimizedServePath = `${getIsolatedServePath(userId, runId)}${entryHtmlName}`;
+        const dashboardAudit = buildZipDashboardAudit({
+            runId,
+            originalFilename,
+            origSummary,
+            optSummary,
+            beforeSwd,
+            afterSwd,
+            beforeSeo,
+            afterSeo,
+            hasRobotsTxt,
+            hasSitemapXml,
+            fileBreakdown,
+            browserTelemetry: null,
+            originalServePath,
+            optimizedServePath,
+            totalReductionPct,
+        });
+
+        const summary = {
+            resultType: 'ACTUAL_OPTIMIZATION_RESULT',
+            sourceType: 'zip_upload',
+            originalFilename,
+            originalPreserved: true,
+            originalBytes: totalOriginalBytes,
+            optimizedBytes: totalOptimizedBytes,
+            bytesSaved: totalBytesSaved,
+            reductionPercent: totalReductionPct,
+            originalTotalBytes: totalOriginalBytes,
+            optimizedTotalBytes: totalOptimizedBytes,
+            totalBytesSaved,
+            totalReductionPct,
+            beforeAudit,
+            afterAudit,
+            dashboardAudit,
+            byCategory: {
+                images: catStats(
+                    origSummary.totals.imageBytes,
+                    optSummary.totals.imageBytes,
+                    origSummary.totals.imageCount,
+                    optSummary.totals.imageCount
+                ),
+                javascript: catStats(
+                    origSummary.totals.javascriptBytes,
+                    optSummary.totals.javascriptBytes,
+                    origSummary.totals.javascriptCount,
+                    optSummary.totals.javascriptCount
+                ),
+                css: catStats(
+                    origSummary.totals.cssBytes,
+                    optSummary.totals.cssBytes,
+                    origSummary.totals.cssCount,
+                    optSummary.totals.cssCount
+                ),
+                html: catStats(
+                    origSummary.totals.htmlBytes,
+                    optSummary.totals.htmlBytes,
+                    origSummary.totals.htmlCount,
+                    optSummary.totals.htmlCount
+                ),
+                htmlAndOther: catStats(
+                    origSummary.totals.htmlAndOtherBytes,
+                    optSummary.totals.htmlAndOtherBytes,
+                    origSummary.totals.htmlAndOtherCount,
+                    optSummary.totals.htmlAndOtherCount
+                ),
+            },
+            fileBreakdown,
+            operationsCount: operations.length,
+            succeededCount: operations.filter((o) => o.status === 'SUCCESS').length,
+            failedCount: errors.length,
+        };
+
+        return {
+            siteName: originalFilename,
+            status: errors.length > 0 ? 'PARTIAL_SUCCESS' : 'COMPLETED',
+            startedAt,
+            completedAt: new Date().toISOString(),
+            selectedOperations: { sourceType: 'zip_upload', originalFilename },
+            beforeAudit,
+            afterAudit,
+            dashboardAudit,
+            summary,
+            operations,
+            errors,
+            originalServePath,
+            optimizedServePath,
+            isolatedOriginalDir: originalDir,
+            isolatedOutputDir: optimizedDir,
+        };
+    } catch (zipErr) {
+        try {
+            fs.rmSync(runRootDir, { recursive: true, force: true });
+        } catch (_) { }
+        throw zipErr;
+    }
+}
+
 module.exports = {
     ORIGINAL_DIR,
     OPTIMIZED_DIR,
+    STORAGE_OPTIMIZATIONS_ROOT,
+    getIsolatedOptimizedDir,
+    getIsolatedOriginalDir,
+    getIsolatedServePath,
+    getIsolatedOriginalServePath,
+    optimizeUploadedZip,
     ensureOriginalBaselineExists,
     getControlledSiteStatus,
     runControlledOptimization,

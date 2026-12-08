@@ -1,23 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  Legend,
-  ResponsiveContainer,
-} from "recharts";
-import {
   API_BASE_URL,
-  getControlledSiteStatus,
+  downloadOptimizedZip,
   getOptimizationRuns,
-  measureControlledSitesBrowser,
-  runControlledOptimization,
+  uploadOptimizationZip,
 } from "../services/v2Service";
 import { getApiErrorMessage } from "../utils/apiError";
+import { useViewMode } from "../context/ViewModeContext";
 
 function formatKB(bytes) {
   if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) {
@@ -40,44 +30,41 @@ function formatPct(pct) {
   return `${pct}%`;
 }
 
+function withPreviewToken(url, previewToken) {
+  if (!url || !previewToken) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}previewToken=${encodeURIComponent(previewToken)}`;
+}
+
 export default function OptimizationPage() {
-  const [siteStatus, setSiteStatus] = useState(null);
-  const [browserMeasure, setBrowserMeasure] = useState(null);
+  const { isSimple } = useViewMode();
+  const [selectedZipFile, setSelectedZipFile] = useState(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [uploadingZip, setUploadingZip] = useState(false);
+  const [downloadingZip, setDownloadingZip] = useState(false);
+  const [previewLayout, setPreviewLayout] = useState("side-by-side"); // "side-by-side" | "original" | "optimized"
+
   const [runs, setRuns] = useState([]);
   const [activeRun, setActiveRun] = useState(null);
   const [runOriginLabel, setRunOriginLabel] = useState("");
 
-  const [images, setImages] = useState(true);
-  const [javascript, setJavascript] = useState(true);
-  const [css, setCss] = useState(true);
-  const [removeUnusedAssets, setRemoveUnusedAssets] = useState(true);
-  const [imageQuality, setImageQuality] = useState(75);
-  const [maxImageWidth, setMaxImageWidth] = useState(1200);
-
   const [loading, setLoading] = useState(true);
-  const [executing, setExecuting] = useState(false);
-  const [measuringBrowser, setMeasuringBrowser] = useState(false);
   const [error, setError] = useState("");
-  const [browserError, setBrowserError] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
 
   const loadData = async (preserveActive = false) => {
     setLoading(true);
     if (!preserveActive) setError("");
     try {
-      const [statusData, runsData] = await Promise.all([
-        getControlledSiteStatus(),
-        getOptimizationRuns(15),
-      ]);
-      setSiteStatus(statusData);
+      const runsData = await getOptimizationRuns(15);
       setRuns(runsData);
       if (!preserveActive && runsData.length > 0) {
         setActiveRun(runsData[0]);
-        setRunOriginLabel(`Saved Run #${runsData[0].id}`);
+        setRunOriginLabel(`Saved ZIP Run #${runsData[0].id}`);
       }
     } catch (err) {
       setError(
-        getApiErrorMessage(err, "Failed to load controlled website measurements.")
+        getApiErrorMessage(err, "Failed to load saved optimization runs.")
       );
     } finally {
       setLoading(false);
@@ -89,102 +76,68 @@ export default function OptimizationPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleRunOptimization = async () => {
+  const handleZipFileSelect = (file) => {
     setError("");
     setSuccessMsg("");
-    setBrowserMeasure(null);
-    setActiveRun(null);
-    setRunOriginLabel("Current Execution");
-    setExecuting(true);
+    if (!file) return;
+    if (!/\.zip$/i.test(file.name)) {
+      setError("Please select a valid .zip archive.");
+      return;
+    }
+    if (file.size > 30 * 1024 * 1024) {
+      setError("Selected ZIP file exceeds the 30 MB maximum limit.");
+      return;
+    }
+    setSelectedZipFile(file);
+  };
+
+  const handleUploadZip = async (e) => {
+    e.preventDefault();
+    if (!selectedZipFile) {
+      setError("Please select a .zip website archive first.");
+      return;
+    }
+    setError("");
+    setSuccessMsg("");
+    setUploadingZip(true);
     try {
-      const run = await runControlledOptimization({
-        images,
-        javascript,
-        css,
-        imageQuality,
-        maxImageWidth,
-        removeUnusedAssets,
-      });
+      const res = await uploadOptimizationZip(selectedZipFile);
+      const run = res.run;
       setActiveRun(run);
-      setRunOriginLabel("Current Execution");
-      if (run?.status === "PARTIAL_SUCCESS") {
+      setRunOriginLabel(`ZIP Upload #${run?.id || "New"} (${selectedZipFile.name})`);
+      if (res.persisted === false) {
         setError(
-          "Optimization finished with partial errors. Review failed operations below."
+          `ZIP optimization completed, but database persistence failed: ${
+            res.persistenceError || "Unknown error"
+          }`
         );
       } else {
         setSuccessMsg(
-          `Actual optimization completed (${formatPct(
-            run.summary?.totalReductionPct
-          )} live filesystem reduction). Original baseline preserved untouched.`
+          `Website ZIP optimized (${formatPct(
+            run?.summary?.totalReductionPct
+          )} disk reduction). Live before/after preview and download are ready.`
         );
       }
       await loadData(true);
     } catch (err) {
-      const failedRun = err?.response?.data?.run || null;
-      setActiveRun(failedRun);
-      setRunOriginLabel("Current Execution (Failed)");
-      setError(
-        getApiErrorMessage(err, "Controlled website optimization failed.")
-      );
-      await loadData(true);
+      setError(getApiErrorMessage(err, "ZIP upload optimization failed."));
     } finally {
-      setExecuting(false);
+      setUploadingZip(false);
     }
   };
 
-  const handleMeasureBrowser = async () => {
-    setBrowserError("");
-    setMeasuringBrowser(true);
+  const handleDownloadZip = async (runId) => {
+    if (!runId) return;
+    setDownloadingZip(true);
+    setError("");
     try {
-      const data = await measureControlledSitesBrowser();
-      setBrowserMeasure(data);
+      await downloadOptimizedZip(runId);
     } catch (err) {
-      setBrowserError(
-        getApiErrorMessage(err, "Playwright browser measurement failed.")
-      );
+      setError(getApiErrorMessage(err, "Failed to download optimized ZIP."));
     } finally {
-      setMeasuringBrowser(false);
+      setDownloadingZip(false);
     }
   };
-
-  const origTotals = siteStatus?.original?.totals || null;
-  const optExists = Boolean(siteStatus?.optimized?.exists);
-  const optTotals = optExists ? siteStatus?.optimized?.totals : null;
-  const diskComparison = siteStatus?.comparison || null;
-
-  const diskCategoryChartData =
-    origTotals && optTotals && diskComparison?.byCategory
-      ? [
-          {
-            category: "Images",
-            OriginalKB: Number((diskComparison.byCategory.images.originalBytes / 1024).toFixed(2)),
-            OptimizedKB: Number((diskComparison.byCategory.images.optimizedBytes / 1024).toFixed(2)),
-            ReductionPct: diskComparison.byCategory.images.reductionPct,
-          },
-          {
-            category: "JavaScript",
-            OriginalKB: Number((diskComparison.byCategory.javascript.originalBytes / 1024).toFixed(2)),
-            OptimizedKB: Number((diskComparison.byCategory.javascript.optimizedBytes / 1024).toFixed(2)),
-            ReductionPct: diskComparison.byCategory.javascript.reductionPct,
-          },
-          {
-            category: "CSS",
-            OriginalKB: Number((diskComparison.byCategory.css.originalBytes / 1024).toFixed(2)),
-            OptimizedKB: Number((diskComparison.byCategory.css.optimizedBytes / 1024).toFixed(2)),
-            ReductionPct: diskComparison.byCategory.css.reductionPct,
-          },
-          {
-            category: "HTML & Other",
-            OriginalKB: Number((diskComparison.byCategory.htmlAndOther.originalBytes / 1024).toFixed(2)),
-            OptimizedKB: Number((diskComparison.byCategory.htmlAndOther.optimizedBytes / 1024).toFixed(2)),
-            ReductionPct: diskComparison.byCategory.htmlAndOther.reductionPct,
-          },
-        ]
-      : [];
-
-  const reductionPctChartData = diskCategoryChartData.filter(
-    (d) => d.ReductionPct !== null && d.ReductionPct !== undefined
-  );
 
   const selectedRunCats = activeRun?.summary?.byCategory
     ? [
@@ -208,535 +161,374 @@ export default function OptimizationPage() {
     : [];
 
   return (
-    <div className="max-w-6xl mx-auto px-4 py-8 space-y-6">
-      <header className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-3">
+    <div className="max-w-7xl mx-auto px-4 py-8 space-y-6 text-[#102B20]">
+      <header className="bg-[#123024] border-2 border-[#1E4A36] rounded-none p-6 space-y-3 text-[#FAF8F3]">
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
           <div>
-            <p className="text-xs uppercase tracking-[0.18em] text-brand-dark font-semibold">
+            <p className="text-xs uppercase tracking-[0.18em] text-[#6EE7B7] font-semibold">
               CarbonLens 2.0 · Module 3
             </p>
-            <h1 className="text-2xl font-semibold text-slate-900 mt-1">
-              Actual Website Optimization Demonstration
+            <h1 className="font-display text-2xl sm:text-3xl font-normal tracking-tight text-[#FAF8F3] mt-1">
+              Website Carbon Optimization Engine
             </h1>
-            <p className="text-sm text-slate-600 mt-1">
-              Executes real asset transformations (sharp WebP conversion &amp;
-              resizing, Terser JS minification, CleanCSS minification, unused
-              asset removal) on our owned controlled test website.
+            <p className="text-sm text-[#FAF8F3]/75 mt-1">
+              Upload your static website <code>.zip</code> to compress images, minify HTML/CSS/JS,
+              measure live Chromium CO₂ savings, preview before &amp; after, and download the optimized build.
             </p>
           </div>
           <Link
             to="/dashboard"
-            className="px-3 py-2 rounded-md border border-slate-300 text-sm text-slate-700 hover:bg-slate-50 self-start"
+            className="px-3 py-2 rounded-none border-2 border-[#1E4A36] bg-[#194231] text-sm font-medium text-[#FAF8F3] hover:bg-[#214A38] self-start"
           >
             Back to Dashboard
           </Link>
         </div>
 
-        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
-          <strong>ACTUAL FILE-LEVEL OPTIMIZATION:</strong> Modifies real files in{" "}
-          <code>research/test-website/optimized/</code> while keeping{" "}
-          <code>research/test-website/original/</code> strictly immutable. Disk
-          sizes, browser transfer sizes, and calculated CO₂/energy estimates are
-          reported in separate sections.
+        <div className="p-3 rounded-none bg-[#0B2118]/70 border-2 border-[#1E4A36] text-xs text-[#FAF8F3]/80">
+          <strong className="text-[#6EE7B7]">ACTUAL FILE-LEVEL OPTIMIZATION:</strong> Upload your static website{" "}
+          <code>.zip</code> archive below to audit SWD Eco-Score &amp; HTML SEO checks before and after real asset compression.
+          All outputs are isolated per-user and per-run under <code>backend/storage/optimizations/</code> while keeping
+          originals strictly immutable.
         </div>
       </header>
 
       {error && (
-        <div className="p-3 rounded-md bg-red-50 text-red-700 text-sm border border-red-200">
+        <div className="p-3 rounded-none bg-[#FAF8F3] text-[#991B1B] text-sm border-2 border-[#991B1B]">
           {error}
         </div>
       )}
       {successMsg && (
-        <div className="p-3 rounded-md bg-emerald-50 text-emerald-800 text-sm border border-emerald-200">
+        <div className="p-3 rounded-none bg-[#FAF8F3] text-[#102B20] text-sm border-2 border-[#1E4A36]">
           {successMsg}
         </div>
       )}
 
-      {loading && !siteStatus ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 text-sm text-slate-500">
-          Inspecting controlled website files on disk...
-        </div>
-      ) : !siteStatus ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 text-sm text-slate-600">
-          No measurement data available. Run the optimization pipeline to generate
-          results.
-        </div>
-      ) : (
-        <>
-          {/* SECTION 1: FILESYSTEM MEASUREMENTS */}
-          <section className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-lg font-semibold text-slate-900">
-                  1. Live Filesystem Measurements (On Disk)
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Source: <code>{siteStatus.measurementSource}</code> · Measured
-                  at:{" "}
-                  {siteStatus.measurementTimestamp
-                    ? new Date(siteStatus.measurementTimestamp).toLocaleString()
-                    : "Unavailable"}
-                </p>
-              </div>
-              <span className="text-xs font-semibold px-2.5 py-1 rounded bg-slate-100 text-slate-700 border border-slate-200">
-                MEASURED · DISK
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold uppercase px-2.5 py-0.5 rounded bg-slate-100 text-slate-700">
-                    Original Baseline (MEASURED · DISK)
-                  </span>
-                  <a
-                    href={`${API_BASE_URL}${siteStatus.originalServePath}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-xs font-semibold text-brand hover:underline"
-                  >
-                    Open Original Site ↗
-                  </a>
-                </div>
-                <p className="text-2xl font-semibold text-slate-900">
-                  {formatKB(origTotals?.totalBytes)}{" "}
-                  <span className="text-xs font-normal text-slate-500">
-                    ({formatBytes(origTotals?.totalBytes)} ·{" "}
-                    {origTotals?.totalFiles ?? "—"} files)
-                  </span>
-                </p>
-                <div className="text-xs text-slate-600 grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-                  <div>
-                    <strong>Images ({origTotals?.imageCount ?? "—"}):</strong>{" "}
-                    {formatKB(origTotals?.imageBytes)}
-                  </div>
-                  <div>
-                    <strong>JS ({origTotals?.javascriptCount ?? "—"}):</strong>{" "}
-                    {formatKB(origTotals?.javascriptBytes)}
-                  </div>
-                  <div>
-                    <strong>CSS ({origTotals?.cssCount ?? "—"}):</strong>{" "}
-                    {formatKB(origTotals?.cssBytes)}
-                  </div>
-                  <div>
-                    <strong>HTML/Other ({origTotals?.htmlAndOtherCount ?? "—"}):</strong>{" "}
-                    {formatKB(origTotals?.htmlAndOtherBytes)}
-                  </div>
-                </div>
-              </div>
-
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold uppercase px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                    Optimized Output (MEASURED · DISK)
-                  </span>
-                  {optExists && (
-                    <a
-                      href={`${API_BASE_URL}${siteStatus.optimizedServePath}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-xs font-semibold text-brand hover:underline"
-                    >
-                      Open Optimized Site ↗
-                    </a>
-                  )}
-                </div>
-                {optExists && optTotals ? (
-                  <>
-                    <p className="text-2xl font-semibold text-emerald-700">
-                      {formatKB(optTotals.totalBytes)}{" "}
-                      <span className="text-xs font-normal text-slate-500">
-                        ({formatBytes(optTotals.totalBytes)} ·{" "}
-                        {optTotals.totalFiles} files · -
-                        {formatPct(diskComparison?.total?.reductionPct)})
-                      </span>
-                    </p>
-                    <div className="text-xs text-slate-600 grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-                      <div>
-                        <strong>Images ({optTotals.imageCount}):</strong>{" "}
-                        {formatKB(optTotals.imageBytes)}
-                      </div>
-                      <div>
-                        <strong>JS ({optTotals.javascriptCount}):</strong>{" "}
-                        {formatKB(optTotals.javascriptBytes)}
-                      </div>
-                      <div>
-                        <strong>CSS ({optTotals.cssCount}):</strong>{" "}
-                        {formatKB(optTotals.cssBytes)}
-                      </div>
-                      <div>
-                        <strong>HTML/Other ({optTotals.htmlAndOtherCount}):</strong>{" "}
-                        {formatKB(optTotals.htmlAndOtherBytes)}
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <p className="text-sm text-slate-500">
-                    No measurement data available. Run the optimization pipeline
-                    to generate results.
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {optExists && diskCategoryChartData.length > 0 ? (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-                <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
-                  <div className="flex items-center justify-between mb-3">
-                    <h3 className="text-sm font-semibold text-slate-900">
-                      Measured Asset Size Comparison on Disk (KB)
-                    </h3>
-                    <span className="text-[11px] font-semibold text-slate-500">
-                      Reconciled:{" "}
-                      {diskComparison?.reconciliationVerified ? "YES" : "NO"}
-                    </span>
-                  </div>
-                  <div className="h-64 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={diskCategoryChartData}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                        <XAxis dataKey="category" tick={{ fontSize: 12 }} />
-                        <YAxis tick={{ fontSize: 12 }} unit=" KB" />
-                        <Tooltip />
-                        <Legend />
-                        <Bar
-                          dataKey="OriginalKB"
-                          name="Original on Disk (KB)"
-                          fill="#64748b"
-                        />
-                        <Bar
-                          dataKey="OptimizedKB"
-                          name="Optimized on Disk (KB)"
-                          fill="#16a34a"
-                        />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
-                </div>
-
-                {reductionPctChartData.length > 0 && (
-                  <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
-                    <h3 className="text-sm font-semibold text-slate-900 mb-3">
-                      Disk Category Size Reduction (%) — Measured
-                    </h3>
-                    <div className="h-64 w-full">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={reductionPctChartData}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                          <XAxis dataKey="category" tick={{ fontSize: 12 }} />
-                          <YAxis domain={[0, 100]} tick={{ fontSize: 12 }} unit="%" />
-                          <Tooltip formatter={(v) => [`${v}%`, "Reduction"]} />
-                          <Legend />
-                          <Bar
-                            dataKey="ReductionPct"
-                            name="Measured Disk Reduction %"
-                            fill="#2563eb"
-                          />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="bg-white border border-slate-200 rounded-xl p-5 text-sm text-slate-500">
-                No measurement data available. Run the optimization pipeline to
-                generate results.
-              </div>
-            )}
-          </section>
-
-          {/* SECTION 2: EXECUTE OPTIMIZATION PIPELINE */}
-          <section className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
-            <h2 className="text-base font-semibold text-slate-900">
-              2. Execute Real Asset Optimization Pipeline
+      <section className="bg-[#FAF8F3] text-[#102B20] border-2 border-[#102B20] rounded-none p-6 space-y-5">
+          <div>
+            <h2 className="text-xs font-bold tracking-[0.12em] uppercase text-[#102B20]">
+              Upload Static Website Archive (.zip)
             </h2>
+            <p className="text-sm text-[#102B20]/80 mt-1">
+              Upload a <code>.zip</code> containing <code>index.html</code> (max 30 MB). CarbonLens
+              compresses PNG/JPG/WebP/SVG images, minifies HTML/CSS/JS, injects lazy loading,
+              measures live Chromium transfer &amp; CO₂, and packages a downloadable build.
+            </p>
+          </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-sm">
-              <label className="flex items-center gap-2 p-3 border border-slate-200 rounded-lg cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={images}
-                  onChange={(e) => setImages(e.target.checked)}
-                  className="accent-brand"
-                />
-                <span>Images (sharp → WebP)</span>
-              </label>
-              <label className="flex items-center gap-2 p-3 border border-slate-200 rounded-lg cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={javascript}
-                  onChange={(e) => setJavascript(e.target.checked)}
-                  className="accent-brand"
-                />
-                <span>JavaScript (Terser)</span>
-              </label>
-              <label className="flex items-center gap-2 p-3 border border-slate-200 rounded-lg cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={css}
-                  onChange={(e) => setCss(e.target.checked)}
-                  className="accent-brand"
-                />
-                <span>CSS (CleanCSS)</span>
-              </label>
-              <label className="flex items-center gap-2 p-3 border border-slate-200 rounded-lg cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={removeUnusedAssets}
-                  onChange={(e) => setRemoveUnusedAssets(e.target.checked)}
-                  className="accent-brand"
-                />
-                <span>Remove Unused Assets</span>
-              </label>
-            </div>
+          <form onSubmit={handleUploadZip} className="space-y-4">
+            <label
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                handleZipFileSelect(e.dataTransfer?.files?.[0]);
+              }}
+              className={`block border-2 border-dashed rounded-none p-6 text-center cursor-pointer transition-colors ${
+                dragOver
+                  ? "border-[#1E4A36] bg-[#EAE4D7]"
+                  : "border-[#102B20] hover:bg-[#EAE4D7] bg-[#F2EFE7]"
+              }`}
+            >
+              <input
+                type="file"
+                accept=".zip,application/zip"
+                className="hidden"
+                onChange={(e) => handleZipFileSelect(e.target.files?.[0])}
+              />
+              <p className="text-sm font-semibold text-[#102B20]">
+                {selectedZipFile
+                  ? `Selected: ${selectedZipFile.name} (${formatKB(selectedZipFile.size)})`
+                  : "Drag and drop your website .zip here, or click to browse"}
+              </p>
+              <p className="text-xs text-[#102B20]/70 mt-1">
+                Max 30 MB · Symlinks, executables, and path-traversal entries are rejected
+              </p>
+            </label>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">
-                  WebP Quality: <strong>{imageQuality}</strong>
-                </label>
-                <input
-                  type="range"
-                  min={40}
-                  max={95}
-                  value={imageQuality}
-                  onChange={(e) => setImageQuality(Number(e.target.value))}
-                  className="w-full accent-brand"
-                />
-              </div>
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">
-                  Max Hero Image Width: <strong>{maxImageWidth}px</strong>
-                </label>
-                <input
-                  type="range"
-                  min={400}
-                  max={2000}
-                  step={50}
-                  value={maxImageWidth}
-                  onChange={(e) => setMaxImageWidth(Number(e.target.value))}
-                  className="w-full accent-brand"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <button
-                type="button"
-                disabled={executing}
-                onClick={handleRunOptimization}
-                className="px-4 py-2 rounded-md bg-brand text-white text-sm font-medium hover:bg-brand-dark disabled:opacity-60"
+                type="submit"
+                disabled={uploadingZip || !selectedZipFile}
+                className="px-4 py-2 rounded-none bg-[#123024] text-[#FAF8F3] border-2 border-[#102B20] text-sm font-semibold hover:bg-[#1E4A36] disabled:opacity-60"
               >
-                {executing ? "Optimizing Assets..." : "Run Actual Optimization"}
+                {uploadingZip ? "Uploading, Optimizing & Measuring..." : "Upload & Optimize ZIP"}
               </button>
-              <button
-                type="button"
-                disabled={measuringBrowser}
-                onClick={handleMeasureBrowser}
-                className="px-4 py-2 rounded-md bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 disabled:opacity-60"
-              >
-                {measuringBrowser
-                  ? "Measuring in Chromium..."
-                  : "Measure Both Sites in Playwright Browser"}
-              </button>
-            </div>
-          </section>
-
-          {/* SECTION 3: BROWSER TRANSFER MEASUREMENTS VS CALCULATED ESTIMATES */}
-          <section className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900">
-                  3. Live Browser Transfer Measurements (Playwright) &amp;
-                  Calculated Estimates
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Separates actual HTTP bytes transferred in headless Chromium
-                  (MEASURED) from CarbonLens formula estimates (CALCULATED).
-                </p>
-              </div>
-              <div className="flex gap-2">
-                <span className="text-xs font-semibold px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
-                  MEASURED · BROWSER
-                </span>
-                <span className="text-xs font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
-                  CALCULATED
-                </span>
-              </div>
+              {activeRun?.id && activeRun?.summary?.sourceType === "zip_upload" && (
+                <>
+                  <button
+                    type="button"
+                    disabled={downloadingZip}
+                    onClick={() => handleDownloadZip(activeRun.id)}
+                    className="px-4 py-2 rounded-none bg-[#FAF8F3] border-2 border-[#102B20] text-sm font-semibold text-[#102B20] hover:bg-[#F2EFE7] disabled:opacity-60"
+                  >
+                    {downloadingZip ? "Preparing ZIP..." : "Download Optimized ZIP"}
+                  </button>
+                  <Link
+                    to={`/validation?optimizationRunId=${activeRun.id}`}
+                    className="px-4 py-2 rounded-none bg-[#F2EFE7] border-2 border-[#102B20] text-sm font-semibold text-[#102B20] hover:bg-[#EAE4D7]"
+                  >
+                    Run Statistical Proof (Module 4) →
+                  </Link>
+                </>
+              )}
             </div>
 
-            {browserError && (
-              <div className="p-3 rounded bg-red-50 border border-red-200 text-xs text-red-700">
-                {browserError}
+            {uploadingZip && (
+              <div className="p-3 rounded-none bg-[#F2EFE7] border-2 border-[#102B20] flex items-center gap-3 text-xs text-[#102B20]">
+                <span className="h-4 w-4 rounded-none border-2 border-[#102B20] border-t-transparent animate-spin shrink-0" />
+                <span>
+                  Extracting archive → Compressing assets → Measuring real browser CO₂...
+                </span>
               </div>
             )}
+          </form>
 
-            {!browserMeasure ? (
-              <p className="text-sm text-slate-500">
-                No browser measurement data available yet. Click "Measure Both
-                Sites in Playwright Browser" above to run live Chromium
-                measurements.
-              </p>
-            ) : (
-              <div className="space-y-4">
-                <p className="text-xs text-slate-500">
-                  Browser:{" "}
-                  <code>
-                    {browserMeasure.original?.browserConfig?.browser}{" "}
-                    {browserMeasure.original?.browserConfig?.browserVersion}
-                  </code>{" "}
-                  · Viewport:{" "}
-                  {browserMeasure.original?.browserConfig?.viewport?.width}x
-                  {browserMeasure.original?.browserConfig?.viewport?.height} ·
-                  Measured at:{" "}
-                  {new Date(browserMeasure.measurementTimestamp).toLocaleString()}
-                </p>
-
-                <div className="overflow-x-auto">
-                  <table className="min-w-full text-xs">
-                    <thead className="text-left text-slate-500 uppercase border-b border-slate-200">
-                      <tr>
-                        <th className="py-2 pr-4">Metric</th>
-                        <th className="py-2 pr-4">Category</th>
-                        <th className="py-2 pr-4">Original Site</th>
-                        <th className="py-2 pr-4">Optimized Site</th>
-                        <th className="py-2">Delta</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr className="border-b border-slate-100">
-                        <td className="py-2 pr-4 font-medium">Transferred Bytes</td>
-                        <td className="py-2 pr-4">MEASURED · BROWSER</td>
-                        <td className="py-2 pr-4">
-                          {formatBytes(browserMeasure.original?.measuredBrowser?.totalBytes)}
-                        </td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.optimized
-                            ? formatBytes(browserMeasure.optimized.measuredBrowser.totalBytes)
-                            : "Unavailable"}
-                        </td>
-                        <td className="py-2 font-semibold text-emerald-700">
-                          {browserMeasure.comparison
-                            ? `-${formatPct(browserMeasure.comparison.transferredReductionPct)}`
-                            : "—"}
-                        </td>
-                      </tr>
-                      <tr className="border-b border-slate-100">
-                        <td className="py-2 pr-4 font-medium">HTTP Requests</td>
-                        <td className="py-2 pr-4">MEASURED · BROWSER</td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.original?.measuredBrowser?.totalRequests ?? "—"}
-                        </td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.optimized?.measuredBrowser?.totalRequests ?? "Unavailable"}
-                        </td>
-                        <td className="py-2">
-                          {browserMeasure.comparison
-                            ? `-${browserMeasure.comparison.requestsSaved} reqs`
-                            : "—"}
-                        </td>
-                      </tr>
-                      <tr className="border-b border-slate-100">
-                        <td className="py-2 pr-4 font-medium">
-                          Image / JS / CSS Transfer
-                        </td>
-                        <td className="py-2 pr-4">MEASURED · BROWSER</td>
-                        <td className="py-2 pr-4">
-                          {formatKB(browserMeasure.original?.measuredBrowser?.imageBytes)} /{" "}
-                          {formatKB(browserMeasure.original?.measuredBrowser?.scriptBytes)} /{" "}
-                          {formatKB(browserMeasure.original?.measuredBrowser?.styleBytes)}
-                        </td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.optimized
-                            ? `${formatKB(browserMeasure.optimized.measuredBrowser.imageBytes)} / ${formatKB(browserMeasure.optimized.measuredBrowser.scriptBytes)} / ${formatKB(browserMeasure.optimized.measuredBrowser.styleBytes)}`
-                            : "Unavailable"}
-                        </td>
-                        <td className="py-2">—</td>
-                      </tr>
-                      <tr className="border-b border-slate-100">
-                        <td className="py-2 pr-4 font-medium">
-                          TTFB / DOMContentLoaded / Load
-                        </td>
-                        <td className="py-2 pr-4">MEASURED · BROWSER</td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.original?.measuredBrowser?.timeToFirstByteMs}ms /{" "}
-                          {browserMeasure.original?.measuredBrowser?.domContentLoadedMs}ms /{" "}
-                          {browserMeasure.original?.measuredBrowser?.pageLoadTimeMs}ms
-                        </td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.optimized
-                            ? `${browserMeasure.optimized.measuredBrowser.timeToFirstByteMs}ms / ${browserMeasure.optimized.measuredBrowser.domContentLoadedMs}ms / ${browserMeasure.optimized.measuredBrowser.pageLoadTimeMs}ms`
-                            : "Unavailable"}
-                        </td>
-                        <td className="py-2">—</td>
-                      </tr>
-                      <tr className="border-b border-slate-100">
-                        <td className="py-2 pr-4 font-medium">
-                          Calculated Energy (kWh)
-                        </td>
-                        <td className="py-2 pr-4">CALCULATED</td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.original?.calculatedEstimates?.energyUsedKWh ?? "—"}
-                        </td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.optimized?.calculatedEstimates?.energyUsedKWh ?? "Unavailable"}
-                        </td>
-                        <td className="py-2">
-                          {browserMeasure.comparison
-                            ? `-${browserMeasure.comparison.energySavedKWh} kWh`
-                            : "—"}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td className="py-2 pr-4 font-medium">
-                          Calculated CO₂ (g) &amp; Score
-                        </td>
-                        <td className="py-2 pr-4">CALCULATED</td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.original?.calculatedEstimates?.co2EstimateGrams}g ·{" "}
-                          {browserMeasure.original?.calculatedEstimates?.carbonScore}/100
-                        </td>
-                        <td className="py-2 pr-4">
-                          {browserMeasure.optimized
-                            ? `${browserMeasure.optimized.calculatedEstimates.co2EstimateGrams}g · ${browserMeasure.optimized.calculatedEstimates.carbonScore}/100`
-                            : "Unavailable"}
-                        </td>
-                        <td className="py-2 font-semibold text-emerald-700">
-                          {browserMeasure.comparison
-                            ? `-${browserMeasure.comparison.co2SavedGrams}g (+${browserMeasure.comparison.scoreDelta} pts)`
-                            : "—"}
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
+          {activeRun?.summary?.sourceType === "zip_upload" && (
+            <div className="space-y-6 pt-4 border-t-2 border-[#102B20]">
+              <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+                <div className="p-3 rounded-none bg-[#F2EFE7] border-2 border-[#102B20]">
+                  <p className="text-[11px] font-bold tracking-[0.08em] uppercase text-[#102B20]/70">
+                    Total Disk (Before → After)
+                  </p>
+                  <p className="text-sm font-semibold font-metric tabular-nums text-[#102B20] mt-0.5">
+                    {formatKB(activeRun.summary.originalBytes)} →{" "}
+                    <span className="text-[#1E4A36]">
+                      {formatKB(activeRun.summary.optimizedBytes)}
+                    </span>
+                  </p>
+                </div>
+                <div className="p-3 rounded-none bg-[#123024] text-[#FAF8F3] border-2 border-[#1E4A36]">
+                  <p className="text-[11px] font-bold tracking-[0.08em] uppercase text-[#6EE7B7]">
+                    Disk Reduction
+                  </p>
+                  <p className="text-base font-semibold font-metric tabular-nums text-[#FAF8F3] mt-0.5">
+                    {formatPct(activeRun.summary.totalReductionPct)}
+                  </p>
+                </div>
+                <div className="p-3 rounded-none bg-[#F2EFE7] border-2 border-[#102B20]">
+                  <p className="text-[11px] font-bold tracking-[0.08em] uppercase text-[#102B20]/70">
+                    Network Transfer
+                  </p>
+                  <p className="text-sm font-semibold font-metric tabular-nums text-[#102B20] mt-0.5">
+                    {activeRun.summary.browserTelemetry?.original?.measuredBrowser?.totalBytes != null
+                      ? `${formatKB(activeRun.summary.browserTelemetry.original.measuredBrowser.totalBytes)} → ${formatKB(activeRun.summary.browserTelemetry.optimized?.measuredBrowser?.totalBytes)}`
+                      : "—"}
+                  </p>
+                </div>
+                <div className="p-3 rounded-none bg-[#F2EFE7] border-2 border-[#102B20]">
+                  <p className="text-[11px] font-bold tracking-[0.08em] uppercase text-[#102B20]/70">
+                    Energy Saved (kWh)
+                  </p>
+                  <p className="text-base font-semibold font-metric tabular-nums text-[#102B20] mt-0.5">
+                    {activeRun.summary.browserTelemetry?.comparison?.energySavedKWh != null
+                      ? `${activeRun.summary.browserTelemetry.comparison.energySavedKWh}`
+                      : "—"}
+                  </p>
+                </div>
+                <div className="p-3 rounded-none bg-[#F2EFE7] border-2 border-[#102B20]">
+                  <p className="text-[11px] font-bold tracking-[0.08em] uppercase text-[#102B20]/70">
+                    CO₂ / View (Before → After)
+                  </p>
+                  <p className="text-sm font-semibold font-metric tabular-nums text-[#102B20] mt-0.5">
+                    {activeRun.summary.browserTelemetry?.original?.calculatedEstimates?.co2EstimateGrams != null
+                      ? `${activeRun.summary.browserTelemetry.original.calculatedEstimates.co2EstimateGrams}g → ${activeRun.summary.browserTelemetry.optimized?.calculatedEstimates?.co2EstimateGrams}g`
+                      : "—"}
+                  </p>
+                </div>
+                <div className="p-3 rounded-none bg-[#123024] text-[#FAF8F3] border-2 border-[#1E4A36]">
+                  <p className="text-[11px] font-bold tracking-[0.08em] uppercase text-[#6EE7B7]">
+                    CO₂ Saved / View
+                  </p>
+                  <p className="text-base font-semibold font-metric tabular-nums text-[#FAF8F3] mt-0.5">
+                    {activeRun.summary.browserTelemetry?.comparison?.co2SavedGrams != null
+                      ? `${activeRun.summary.browserTelemetry.comparison.co2SavedGrams} g`
+                      : "—"}
+                  </p>
                 </div>
               </div>
-            )}
-          </section>
-        </>
-      )}
+
+              {isSimple && (
+                <div className="p-4 rounded-none bg-[#123024] border-2 border-[#1E4A36] text-sm text-[#FAF8F3]">
+                  <span className="font-bold text-[#6EE7B7]">Optimization Complete:</span> Your website is{" "}
+                  <span className="font-metric tabular-nums font-semibold">
+                    {formatPct(activeRun.summary.totalReductionPct)}
+                  </span>{" "}
+                  lighter on disk (
+                  <span className="font-metric tabular-nums">
+                    {formatKB(activeRun.summary.originalBytes)} →{" "}
+                    {formatKB(activeRun.summary.optimizedBytes)}
+                  </span>
+                  ). Preview both versions below and download your optimized ZIP.
+                </div>
+              )}
+
+              {!isSimple &&
+                Array.isArray(activeRun.summary.fileBreakdown) &&
+                activeRun.summary.fileBreakdown.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-bold tracking-[0.12em] uppercase text-[#102B20]">
+                      File-by-File Carbon Savings Receipt ({activeRun.summary.fileBreakdown.length} files)
+                    </h3>
+                    <div className="overflow-x-auto max-h-72 border-2 border-[#102B20] rounded-none">
+                      <table className="min-w-full text-xs">
+                        <thead className="bg-[#123024] text-[#FAF8F3] text-xs font-bold tracking-[0.12em] uppercase border-b-2 border-[#102B20]">
+                          <tr>
+                            <th className="py-2 px-3 text-left">File Path</th>
+                            <th className="py-2 px-3 text-left">Type</th>
+                            <th className="py-2 px-3 text-right">Original</th>
+                            <th className="py-2 px-3 text-right">Optimized</th>
+                            <th className="py-2 px-3 text-right">Saved</th>
+                            <th className="py-2 px-3 text-right">Reduction</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y-2 divide-[#102B20]">
+                          {activeRun.summary.fileBreakdown.map((item, idx) => (
+                            <tr key={idx} className="bg-[#FAF8F3]">
+                              <td className="py-1.5 px-3 font-mono text-[#102B20]">
+                                {item.path || item.relativePath}
+                              </td>
+                              <td className="py-1.5 px-3">
+                                <span className="px-1.5 py-0.5 rounded-none border border-[#102B20] bg-[#F2EFE7] text-[#102B20] uppercase font-bold">
+                                  {item.type || item.category}
+                                </span>
+                              </td>
+                              <td className="py-1.5 px-3 font-metric tabular-nums text-right text-[#102B20]">
+                                {formatBytes(item.originalBytes)}
+                              </td>
+                              <td className="py-1.5 px-3 font-metric tabular-nums text-right text-[#102B20]">
+                                {formatBytes(item.optimizedBytes)}
+                              </td>
+                              <td className="py-1.5 px-3 font-metric tabular-nums text-right text-[#1E4A36] font-semibold">
+                                {formatBytes(item.bytesSaved)}
+                              </td>
+                              <td className="py-1.5 px-3 font-metric tabular-nums text-right text-[#1E4A36] font-semibold">
+                                {formatPct(item.reductionPercent)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+              {activeRun.summary.originalServePath && activeRun.summary.optimizedServePath && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-bold tracking-[0.12em] uppercase text-[#102B20]">
+                      Live Before / After Preview
+                    </h3>
+                    <div className="flex items-center gap-1.5 text-xs">
+                      {["side-by-side", "original", "optimized"].map((layout) => (
+                        <button
+                          key={layout}
+                          type="button"
+                          onClick={() => setPreviewLayout(layout)}
+                          className={`px-2.5 py-1 rounded-none border-2 border-[#102B20] font-semibold ${
+                            previewLayout === layout
+                              ? "bg-[#123024] text-[#FAF8F3]"
+                              : "bg-[#F2EFE7] text-[#102B20] hover:bg-[#EAE4D7]"
+                          }`}
+                        >
+                          {layout === "side-by-side"
+                            ? "Side-by-Side"
+                            : layout === "original"
+                              ? "Original Only"
+                              : "Optimized Only"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div
+                    className={`grid gap-4 ${
+                      previewLayout === "side-by-side" ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1"
+                    }`}
+                  >
+                    {previewLayout !== "optimized" && (
+                      <div className="border-2 border-[#102B20] rounded-none overflow-hidden bg-[#FAF8F3]">
+                        <div className="px-3 py-1.5 bg-[#F2EFE7] border-b-2 border-[#102B20] text-xs font-bold uppercase tracking-[0.08em] text-[#102B20] flex items-center justify-between">
+                          <span>Original Build</span>
+                          <a
+                            href={withPreviewToken(
+                              `${API_BASE_URL}${activeRun.summary.originalServePath}`,
+                              activeRun.previewToken
+                            )}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[#102B20] underline"
+                          >
+                            Open in New Tab ↗
+                          </a>
+                        </div>
+                        <iframe
+                          title="Original Uploaded Website Preview"
+                          src={withPreviewToken(
+                            `${API_BASE_URL}${activeRun.summary.originalServePath}`,
+                            activeRun.previewToken
+                          )}
+                          className="w-full h-72 bg-white"
+                          sandbox="allow-scripts"
+                        />
+                      </div>
+                    )}
+                    {previewLayout !== "original" && (
+                      <div className="border-2 border-[#102B20] rounded-none overflow-hidden bg-[#FAF8F3]">
+                        <div className="px-3 py-1.5 bg-[#123024] border-b-2 border-[#102B20] text-xs font-bold uppercase tracking-[0.08em] text-[#6EE7B7] flex items-center justify-between">
+                          <span>Optimized Build</span>
+                          <a
+                            href={withPreviewToken(
+                              `${API_BASE_URL}${activeRun.summary.optimizedServePath}`,
+                              activeRun.previewToken
+                            )}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[#FAF8F3] underline"
+                          >
+                            Open in New Tab ↗
+                          </a>
+                        </div>
+                        <iframe
+                          title="Optimized Uploaded Website Preview"
+                          src={withPreviewToken(
+                            `${API_BASE_URL}${activeRun.summary.optimizedServePath}`,
+                            activeRun.previewToken
+                          )}
+                          className="w-full h-72 bg-white"
+                          sandbox="allow-scripts"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
 
       {activeRun && (
-        <section className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <section className="bg-[#FAF8F3] text-[#102B20] border-2 border-[#102B20] rounded-none p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b-2 border-[#102B20]">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">
+              <h2 className="text-xs font-bold tracking-[0.12em] uppercase text-[#102B20]">
                 Optimization Execution Log{" "}
                 {activeRun.id ? `(#${activeRun.id})` : ""}{" "}
                 {runOriginLabel && (
-                  <span className="text-xs font-normal text-slate-500">
+                  <span className="font-normal text-[#102B20]/70">
                     — {runOriginLabel}
                   </span>
                 )}
               </h2>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs font-metric text-[#102B20]/75 mt-1">
                 Status:{" "}
                 <strong
                   className={
                     activeRun.status === "COMPLETED"
-                      ? "text-emerald-700"
-                      : "text-red-700"
+                      ? "text-[#1E4A36]"
+                      : "text-[#991B1B]"
                   }
                 >
                   {activeRun.status}
@@ -759,14 +551,16 @@ export default function OptimizationPage() {
               {selectedRunCats.map((c) => (
                 <div
                   key={c.category}
-                  className="p-3 rounded-lg bg-slate-50 border border-slate-200"
+                  className="p-3 rounded-none bg-[#F2EFE7] border-2 border-[#102B20]"
                 >
-                  <p className="font-semibold text-slate-700">{c.category}</p>
-                  <p className="text-slate-900 mt-1">
+                  <p className="font-bold uppercase tracking-[0.08em] text-[#102B20]">
+                    {c.category}
+                  </p>
+                  <p className="font-metric tabular-nums text-[#102B20] mt-1">
                     {c.OriginalKB != null ? `${c.OriginalKB} KB` : "—"} →{" "}
                     {c.OptimizedKB != null ? `${c.OptimizedKB} KB` : "—"}
                   </p>
-                  <p className="text-emerald-700 font-medium">
+                  <p className="font-metric tabular-nums text-[#1E4A36] font-semibold">
                     Reduction: {formatPct(c.reductionPct)}
                   </p>
                 </div>
@@ -775,61 +569,67 @@ export default function OptimizationPage() {
           )}
 
           {Array.isArray(activeRun.errors) && activeRun.errors.length > 0 && (
-            <div className="p-3 rounded bg-red-50 border border-red-200 text-xs text-red-700">
+            <div className="p-3 rounded-none bg-[#FAF8F3] border-2 border-[#991B1B] text-xs text-[#991B1B]">
               Errors: {JSON.stringify(activeRun.errors)}
             </div>
           )}
 
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto border-2 border-[#102B20] rounded-none">
             <table className="min-w-full text-xs">
-              <thead className="text-left text-slate-500 uppercase border-b border-slate-200">
+              <thead className="bg-[#123024] text-[#FAF8F3] text-xs font-bold tracking-[0.12em] uppercase border-b-2 border-[#102B20]">
                 <tr>
-                  <th className="py-2 pr-3">Category</th>
-                  <th className="py-2 pr-3">Status</th>
-                  <th className="py-2 pr-3">Original File</th>
-                  <th className="py-2 pr-3">Optimized File</th>
-                  <th className="py-2 pr-3">Operation</th>
-                  <th className="py-2 pr-3">Orig KB</th>
-                  <th className="py-2 pr-3">Opt KB</th>
-                  <th className="py-2">Reduction</th>
+                  <th className="py-2 px-3 text-left">Category</th>
+                  <th className="py-2 px-3 text-left">Status</th>
+                  <th className="py-2 px-3 text-left">Original File</th>
+                  <th className="py-2 px-3 text-left">Optimized File</th>
+                  <th className="py-2 px-3 text-left">Operation</th>
+                  <th className="py-2 px-3 text-right">Orig KB</th>
+                  <th className="py-2 px-3 text-right">Opt KB</th>
+                  <th className="py-2 px-3 text-right">Reduction</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y-2 divide-[#102B20]">
                 {(activeRun.operations || []).map((op, idx) => (
-                  <tr key={idx} className="border-b border-slate-100">
-                    <td className="py-2 pr-3 font-medium">{op.category}</td>
-                    <td className="py-2 pr-3">
+                  <tr key={idx} className="bg-[#FAF8F3]">
+                    <td className="py-2 px-3 font-semibold text-[#102B20]">{op.category}</td>
+                    <td className="py-2 px-3">
                       <span
-                        className={`px-1.5 py-0.5 rounded font-semibold ${
+                        className={`px-1.5 py-0.5 rounded-none border font-bold uppercase ${
                           op.status === "SUCCESS"
-                            ? "bg-emerald-100 text-emerald-700"
-                            : "bg-red-100 text-red-700"
+                            ? "bg-[#2F6F4E]/15 text-[#102B20] border-[#1E4A36]"
+                            : "bg-[#991B1B]/10 text-[#991B1B] border-[#991B1B]"
                         }`}
                       >
                         {op.status}
                       </span>
                     </td>
-                    <td className="py-2 pr-3 font-mono">{op.originalFile}</td>
-                    <td className="py-2 pr-3 font-mono">
-                      {op.optimizedFile || "—"}
+                    <td className="py-2 px-3 font-mono text-[#102B20]">
+                      {op.originalFile || op.file || "—"}
                     </td>
-                    <td className="py-2 pr-3">
-                      {op.operation}
+                    <td className="py-2 px-3 font-mono text-[#102B20]">
+                      {op.optimizedFile || op.file || "—"}
+                    </td>
+                    <td className="py-2 px-3 text-[#102B20]">
+                      {op.operation || op.action || "—"}
                       {op.originalDimensions && op.optimizedDimensions && (
-                        <span className="block text-[11px] text-slate-500">
+                        <span className="block text-[11px] font-metric text-[#102B20]/70">
                           Dimensions: {op.originalDimensions} →{" "}
                           {op.optimizedDimensions}
                         </span>
                       )}
                       {op.error && (
-                        <span className="block text-[11px] text-red-600">
+                        <span className="block text-[11px] text-[#991B1B]">
                           Error: {op.error}
                         </span>
                       )}
                     </td>
-                    <td className="py-2 pr-3">{formatKB(op.originalBytes)}</td>
-                    <td className="py-2 pr-3">{formatKB(op.optimizedBytes)}</td>
-                    <td className="py-2 font-semibold text-emerald-700">
+                    <td className="py-2 px-3 font-metric tabular-nums text-right text-[#102B20]">
+                      {formatKB(op.originalBytes)}
+                    </td>
+                    <td className="py-2 px-3 font-metric tabular-nums text-right text-[#102B20]">
+                      {formatKB(op.optimizedBytes)}
+                    </td>
+                    <td className="py-2 px-3 font-metric tabular-nums text-right font-semibold text-[#1E4A36]">
                       {formatPct(op.reductionPct)}
                     </td>
                   </tr>
@@ -840,49 +640,53 @@ export default function OptimizationPage() {
         </section>
       )}
 
-      <section className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-3">
-        <h2 className="text-base font-semibold text-slate-900">
-          Saved Optimization Runs ({runs.length})
+      <section className="bg-[#FAF8F3] text-[#102B20] border-2 border-[#102B20] rounded-none p-5 space-y-3">
+        <h2 className="text-xs font-bold tracking-[0.12em] uppercase text-[#102B20]">
+          Saved .zip Optimization Runs ({runs.length})
         </h2>
-        {runs.length === 0 ? (
-          <p className="text-sm text-slate-500">
-            No saved optimization runs recorded in database yet.
+        {loading && runs.length === 0 ? (
+          <p className="text-sm text-[#102B20]/70">Loading saved .zip optimization runs...</p>
+        ) : runs.length === 0 ? (
+          <p className="text-sm text-[#102B20]/70">
+            No uploaded .zip optimization runs recorded in database yet.
           </p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto border-2 border-[#102B20] rounded-none">
             <table className="min-w-full text-sm">
-              <thead className="text-left text-xs text-slate-500 uppercase border-b border-slate-200">
+              <thead className="bg-[#123024] text-[#FAF8F3] text-xs font-bold tracking-[0.12em] uppercase border-b-2 border-[#102B20]">
                 <tr>
-                  <th className="py-2 pr-4">Run ID</th>
-                  <th className="py-2 pr-4">Status</th>
-                  <th className="py-2 pr-4">Original</th>
-                  <th className="py-2 pr-4">Optimized</th>
-                  <th className="py-2 pr-4">Reduction</th>
-                  <th className="py-2">Action</th>
+                  <th className="py-2 px-3 text-left">Run ID</th>
+                  <th className="py-2 px-3 text-left">Status</th>
+                  <th className="py-2 px-3 text-right">Original</th>
+                  <th className="py-2 px-3 text-right">Optimized</th>
+                  <th className="py-2 px-3 text-right">Reduction</th>
+                  <th className="py-2 px-3 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y-2 divide-[#102B20]">
                 {runs.map((run) => (
-                  <tr key={run.id} className="border-b border-slate-100">
-                    <td className="py-2 pr-4 font-medium">#{run.id}</td>
-                    <td className="py-2 pr-4 text-xs">{run.status}</td>
-                    <td className="py-2 pr-4">
+                  <tr key={run.id} className="bg-[#FAF8F3]">
+                    <td className="py-2 px-3 font-metric tabular-nums font-semibold text-[#102B20]">
+                      #{run.id}
+                    </td>
+                    <td className="py-2 px-3 text-xs font-metric text-[#102B20]">{run.status}</td>
+                    <td className="py-2 px-3 font-metric tabular-nums text-right text-[#102B20]">
                       {formatKB(run.summary?.originalTotalBytes)}
                     </td>
-                    <td className="py-2 pr-4">
+                    <td className="py-2 px-3 font-metric tabular-nums text-right text-[#102B20]">
                       {formatKB(run.summary?.optimizedTotalBytes)}
                     </td>
-                    <td className="py-2 pr-4">
+                    <td className="py-2 px-3 font-metric tabular-nums text-right font-semibold text-[#1E4A36]">
                       {formatPct(run.summary?.totalReductionPct)}
                     </td>
-                    <td className="py-2">
+                    <td className="py-2 px-3 text-right">
                       <button
                         type="button"
                         onClick={() => {
                           setActiveRun(run);
-                          setRunOriginLabel(`Saved Run #${run.id}`);
+                          setRunOriginLabel(`Saved ZIP Run #${run.id}`);
                         }}
-                        className="text-brand font-medium hover:underline"
+                        className="text-[#102B20] font-semibold underline"
                       >
                         Inspect
                       </button>

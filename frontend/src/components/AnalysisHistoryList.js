@@ -23,14 +23,24 @@ function shortUrl(url) {
   }
 }
 
-function HistoryItemContent({ item }) {
+function HistoryItemContent({ item, isActive = false }) {
   return (
     <>
-      <p className="font-medium truncate">{shortUrl(item.url)}</p>
-      <p className="text-[11px] text-slate-500 truncate">{item.url}</p>
-      <p className="text-[11px] text-slate-400 mt-0.5">
+      <p className="font-semibold truncate">{shortUrl(item.url)}</p>
+      <p
+        className={`text-[11px] font-metric truncate ${
+          isActive ? "text-[#FAF8F3]/80" : "text-[#102B20]/70"
+        }`}
+      >
+        #{item.id} · {item.url}
+      </p>
+      <p
+        className={`text-[11px] font-metric tabular-nums mt-0.5 ${
+          isActive ? "text-[#6EE7B7]" : "text-[#102B20]/65"
+        }`}
+      >
         {formatWhen(item.createdAt)}
-        {item.carbonScore != null ? ` · Score ${item.carbonScore}` : ""}
+        {item.carbonScore != null ? ` · Score ${item.carbonScore}/100` : ""}
         {item.hasSeo ? " · SEO" : ""}
         {item.isLegacy ? " · Limited" : ""}
       </p>
@@ -42,6 +52,7 @@ export default function AnalysisHistoryList({
   activeAnalysisId,
   refreshKey = 0,
   variant = "sidebar",
+  onSelectAnalysis = null,
 }) {
   const navigate = useNavigate();
   const [history, setHistory] = useState([]);
@@ -88,35 +99,43 @@ export default function AnalysisHistoryList({
     };
   }, [refreshKey]);
 
-  const heading = isHorizontal ? "Recent analysis" : "Recent analyses";
+  const handleOpen = (id) => {
+    if (onSelectAnalysis) {
+      onSelectAnalysis(id);
+    } else {
+      navigate(`/dashboard?analysisId=${id}`);
+    }
+  };
+
+  const heading = isHorizontal ? "Recent Analyses" : "Recent Analyses";
   const headingClass = isHorizontal
-    ? "text-lg font-semibold text-slate-900"
-    : "text-sm font-semibold text-slate-900 mb-2";
+    ? "text-xs font-bold tracking-[0.12em] uppercase text-[#102B20]"
+    : "text-[11px] font-bold tracking-[0.12em] uppercase text-[#526058] mb-2";
 
   return (
     <div
       className={
         isHorizontal
           ? "space-y-4"
-          : "mt-5 pt-4 border-t border-slate-200"
+          : "mt-2 px-4 py-3 border-t border-[#D8D2C5]"
       }
     >
       <h2 className={headingClass}>{heading}</h2>
 
       {loading && (
-        <p className={`text-slate-500 ${isHorizontal ? "text-sm" : "text-xs"}`}>
+        <p className={`text-[#102B20]/70 ${isHorizontal ? "text-sm" : "text-xs"}`}>
           Loading history...
         </p>
       )}
 
       {!loading && error && (
-        <p className={`text-red-600 ${isHorizontal ? "text-sm" : "text-xs"}`}>
+        <p className={`text-[#991B1B] ${isHorizontal ? "text-sm" : "text-xs"}`}>
           {error}
         </p>
       )}
 
       {!loading && !error && history.length === 0 && (
-        <p className={`text-slate-500 ${isHorizontal ? "text-sm" : "text-xs"}`}>
+        <p className={`text-[#102B20]/70 ${isHorizontal ? "text-sm" : "text-xs"}`}>
           No saved analyses yet.
         </p>
       )}
@@ -127,10 +146,18 @@ export default function AnalysisHistoryList({
             <button
               key={item.id}
               type="button"
-              onClick={() => navigate(`/analysis/${item.id}`)}
-              className="min-w-[220px] max-w-[260px] shrink-0 text-left rounded-xl px-4 py-3 text-sm border border-slate-200 bg-white shadow-sm hover:border-brand/30 hover:bg-brand/5 transition-colors"
+              onClick={() => handleOpen(item.id)}
+              className="min-w-[230px] max-w-[270px] shrink-0 text-left rounded-none px-4 py-3 text-sm border-2 border-[#102B20] bg-[#FAF8F3] text-[#102B20] hover:bg-[#123024] hover:text-[#FAF8F3] transition-colors group"
             >
-              <HistoryItemContent item={item} />
+              <p className="font-semibold truncate">{shortUrl(item.url)}</p>
+              <p className="text-[11px] font-metric truncate text-[#102B20]/70 group-hover:text-[#FAF8F3]/80">
+                #{item.id} · {item.url}
+              </p>
+              <p className="text-[11px] font-metric tabular-nums mt-0.5 text-[#102B20]/65 group-hover:text-[#6EE7B7]">
+                {formatWhen(item.createdAt)}
+                {item.carbonScore != null ? ` · Score ${item.carbonScore}/100` : ""}
+                {item.hasSeo ? " · SEO" : ""}
+              </p>
             </button>
           ))}
         </div>
@@ -144,14 +171,14 @@ export default function AnalysisHistoryList({
               <li key={item.id}>
                 <button
                   type="button"
-                  onClick={() => navigate(`/analysis/${item.id}`)}
-                  className={`w-full text-left rounded-md px-2 py-2 text-sm transition-colors ${
+                  onClick={() => handleOpen(item.id)}
+                  className={`w-full text-left rounded-none px-2.5 py-2 text-sm border-2 transition-colors ${
                     isActive
-                      ? "bg-brand/10 text-brand-dark border border-brand/20"
-                      : "hover:bg-slate-50 text-slate-700"
+                      ? "bg-[#123024] text-[#FAF8F3] border-[#102B20]"
+                      : "bg-[#FAF8F3] text-[#102B20] border-transparent hover:border-[#102B20] hover:bg-[#F2EFE7]"
                   }`}
                 >
-                  <HistoryItemContent item={item} />
+                  <HistoryItemContent item={item} isActive={isActive} />
                 </button>
               </li>
             );

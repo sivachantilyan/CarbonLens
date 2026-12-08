@@ -1,3 +1,13 @@
-﻿node_modules/
+node_modules/
+backend/.venv/
 .env
+.env.*
+!.env.example
+*.pem
+!backend/certs/ca.pem
 .DS_Store
+.agents/
+carbonlens-intensive-audit.md
+backend/storage/
+carbonlens-batch1-verification.md
+carbonlens-final-audit.md

@@ -2,6 +2,10 @@ import React from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import Navbar from "./components/Navbar";
 import ProtectedRoute from "./components/ProtectedRoute";
+import { ViewModeProvider } from "./context/ViewModeContext";
+import { ActiveScanProvider } from "./context/ActiveScanContext";
+import { UiThemeProvider } from "./context/UiThemeContext";
+import LandingPage from "./pages/LandingPage";
 import Login from "./pages/Login";
 import Register from "./pages/Register";
 import Dashboard from "./pages/Dashboard";
@@ -9,14 +13,19 @@ import AnalysisResult from "./pages/AnalysisResult";
 import AiAgentPage from "./pages/AiAgentPage";
 import SimulatorPage from "./pages/SimulatorPage";
 import OptimizationPage from "./pages/OptimizationPage";
+import ValidationPage from "./pages/ValidationPage";
+import MlPredictorPage from "./pages/MlPredictorPage";
 
 export default function App() {
   return (
-    <div className="min-h-full flex flex-col">
-      <Navbar />
-      <main className="flex-1">
-        <Routes>
-          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+    <UiThemeProvider>
+      <ViewModeProvider>
+        <ActiveScanProvider>
+          <div className="cl-app-shell min-h-full flex flex-col bg-[#0B2118] text-[#FAF8F3]">
+        <Navbar />
+        <main className="flex-1">
+          <Routes>
+          <Route path="/" element={<LandingPage />} />
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
           <Route
@@ -39,7 +48,7 @@ export default function App() {
             path="/analysis"
             element={
               <ProtectedRoute>
-                <AnalysisResult />
+                <Dashboard />
               </ProtectedRoute>
             }
           />
@@ -60,6 +69,14 @@ export default function App() {
             }
           />
           <Route
+            path="/simulations"
+            element={
+              <ProtectedRoute>
+                <SimulatorPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
             path="/optimization"
             element={
               <ProtectedRoute>
@@ -67,9 +84,36 @@ export default function App() {
               </ProtectedRoute>
             }
           />
-          <Route path="*" element={<Navigate to="/dashboard" replace />} />
-        </Routes>
-      </main>
-    </div>
+          <Route
+            path="/validation"
+            element={
+              <ProtectedRoute>
+                <ValidationPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/ml"
+            element={
+              <ProtectedRoute>
+                <MlPredictorPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/ml-predictor"
+            element={
+              <ProtectedRoute>
+                <MlPredictorPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </main>
+        </div>
+        </ActiveScanProvider>
+      </ViewModeProvider>
+    </UiThemeProvider>
   );
 }

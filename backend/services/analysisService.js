@@ -1,8 +1,10 @@
 // backend/services/analysisService.js
 const { chromium } = require('playwright');
+const jwt = require('jsonwebtoken');
 // Imported Phase 1 utility safely at the top
 const { extractMetadata } = require('./seoParser');
 const { auditRobotsTxt, auditSitemapXml, auditLivePages, normalizeInternalUrl, looksLikeAsset } = require('./crawlerService');
+const { validatePublicHttpUrl } = require('../utils/urlValidator');
 
 // Low-memory Chromium flags so the browser can run on constrained hosts (e.g. Render free tier, 512MB).
 // NOTE: intentionally NOT using --single-process / --no-zygote — they crash Chromium on Linux during
@@ -16,55 +18,35 @@ const CHROMIUM_LAUNCH_OPTIONS = {
         '--disable-gpu',
         '--disable-extensions',
         '--disable-background-networking',
+        '--disable-blink-features=AutomationControlled',
         '--mute-audio',
     ],
 };
 
-const PERFORMANCE_GOTO_TIMEOUT_MS = Number(process.env.PERFORMANCE_GOTO_TIMEOUT_MS) || 30000;
-const PERFORMANCE_SETTLE_MS = Number(process.env.PERFORMANCE_SETTLE_MS) || 1500;
+const REALISTIC_USER_AGENT =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const DEFAULT_DESKTOP_VIEWPORT = { width: 1366, height: 768 };
 
-// The BFS spider crawls until its frontier is empty OR this wall-clock time budget elapses — so it
-// genuinely visits each reachable URL rather than stopping at a fixed page number.
-const SEO_CRAWL_TIME_BUDGET_MS = Number(process.env.SEO_CRAWL_TIME_BUDGET_MS) || 35000;
-// Very high safety ceiling only to prevent a runaway/infinite loop on pathological sites.
-const SEO_MAX_CRAWL_PAGES = Number(process.env.SEO_MAX_CRAWL_PAGES) || 500;
-// How many of the discovered pages we re-visit for full metadata extraction (the memory-heavy step).
-const SEO_MAX_METADATA_PAGES = Number(process.env.SEO_MAX_METADATA_PAGES) || 8;
-
-/**
- * METHOD 1: Lightning Fast Performance Profile Scan
- * Backward-compatible with analyzeUrlPerformanceOnly(url).
- * Optional second argument `options` enables reproducible controlled experiments:
- *   - viewport: { width, height } (default { width: 1280, height: 720 })
- *   - waitUntil: 'domcontentloaded' | 'load' (default 'domcontentloaded')
- *   - settleMs: number (default PERFORMANCE_SETTLE_MS)
- *   - disableCache: boolean (default true)
- *   - captureAssetDetails: boolean (default false)
- */
-async function analyzeUrlPerformanceOnly(url, options = {}) {
-    const rootOrigin = new URL(url).origin;
-    const viewport = options.viewport || { width: 1280, height: 720 };
-    const waitUntil = options.waitUntil || 'domcontentloaded';
-    const settleMs = options.settleMs != null ? Number(options.settleMs) : PERFORMANCE_SETTLE_MS;
-    const disableCache = options.disableCache !== false;
-    const captureAssetDetails = Boolean(options.captureAssetDetails);
-
-    const browser = await chromium.launch(CHROMIUM_LAUNCH_OPTIONS);
+async function createRealisticBrowserContext(browser, options = {}) {
     const context = await browser.newContext({
-        viewport,
+        viewport: options.viewport || DEFAULT_DESKTOP_VIEWPORT,
+        userAgent: REALISTIC_USER_AGENT,
+        locale: 'en-IN',
+        timezoneId: 'Asia/Kolkata',
+        extraHTTPHeaders: {
+            'Accept-Language': 'en-IN,en-US;q=0.9,en;q=0.8',
+        },
         bypassCSP: false,
     });
+    await context.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    });
     const page = await context.newPage();
+    return { context, page };
+}
 
-    if (disableCache) {
-        try {
-            const cdp = await context.newCDPSession(page);
-            await cdp.send('Network.enable');
-            await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
-        } catch (_) {}
-    }
-
-    let metrics = {
+function createEmptyNetworkMetrics() {
+    return {
         totalBytes: 0,
         totalRequests: 0,
         thirdPartyRequests: 0,
@@ -79,9 +61,131 @@ async function analyzeUrlPerformanceOnly(url, options = {}) {
         otherCount: 0,
         otherBytes: 0,
     };
+}
 
-    const assetDetails = [];
-    const pendingSizeReads = [];
+const PERFORMANCE_GOTO_TIMEOUT_MS = Number(process.env.PERFORMANCE_GOTO_TIMEOUT_MS) || 30000;
+const PERFORMANCE_SETTLE_MS = Number(process.env.PERFORMANCE_SETTLE_MS) || 1500;
+
+// The BFS spider crawls until its frontier is empty OR this wall-clock time budget elapses — so it
+// genuinely visits each reachable URL rather than stopping at a fixed page number.
+const SEO_CRAWL_TIME_BUDGET_MS = Number(process.env.SEO_CRAWL_TIME_BUDGET_MS) || 35000;
+// Very high safety ceiling only to prevent a runaway/infinite loop on pathological sites.
+const SEO_MAX_CRAWL_PAGES = Number(process.env.SEO_MAX_CRAWL_PAGES) || 500;
+// How many of the discovered pages we re-visit for full metadata extraction (the memory-heavy step).
+const SEO_MAX_METADATA_PAGES = Number(process.env.SEO_MAX_METADATA_PAGES) || 8;
+
+async function installPlaywrightSsrfGuard(page, { allowControlledLocal = false, controlledAuthToken = null } = {}) {
+    let scopedRunPrefix = null;
+    if (controlledAuthToken) {
+        try {
+            const decoded = jwt.decode(controlledAuthToken);
+            if (decoded?.userId != null && decoded?.runId != null) {
+                scopedRunPrefix = `/controlled-site/runs/${decoded.userId}/${decoded.runId}`;
+            }
+        } catch (_) {}
+    }
+
+    const canAttachControlledAuth = (parsedUrl) => {
+        if (!controlledAuthToken || !scopedRunPrefix || !parsedUrl) return false;
+        return (
+            parsedUrl.pathname === scopedRunPrefix ||
+            parsedUrl.pathname.startsWith(`${scopedRunPrefix}/`)
+        );
+    };
+
+    // Skip heavy streams and validate every initial request and 3xx redirect hop before fulfilling.
+    await page.route('**/*', async (route) => {
+        const req = route.request();
+        const type = req.resourceType();
+        if (type === 'media' || type === 'websocket' || type === 'eventsource') {
+            return route.abort();
+        }
+        const reqUrl = req.url();
+        if (!reqUrl.startsWith('http://') && !reqUrl.startsWith('https://')) {
+            return route.continue();
+        }
+
+        let currentUrl = reqUrl;
+        let currentMethod = req.method();
+        try {
+            let currentValidation = await validatePublicHttpUrl(currentUrl, { allowControlledLocal });
+            const baseHeaders = { ...req.headers() };
+            delete baseHeaders.host;
+            const MAX_REDIRECTS = 5;
+
+            for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                const reqHeaders = { ...baseHeaders };
+                if (
+                    currentValidation?.isControlledLocal &&
+                    canAttachControlledAuth(currentValidation.parsedUrl)
+                ) {
+                    reqHeaders.authorization = `Bearer ${controlledAuthToken}`;
+                }
+
+                const apiResponse = await route.fetch({
+                    url: currentUrl,
+                    method: currentMethod,
+                    headers: reqHeaders,
+                    maxRedirects: 0,
+                });
+                const status = apiResponse.status();
+                const location = apiResponse.headers()?.location;
+                if ([301, 302, 303, 307, 308].includes(status) && location) {
+                    const nextUrl = new URL(location, currentUrl).href;
+                    if (!nextUrl.startsWith('http://') && !nextUrl.startsWith('https://')) {
+                        throw new Error(`Blocked non-HTTP redirect scheme: ${nextUrl}`);
+                    }
+                    currentValidation = await validatePublicHttpUrl(nextUrl, { allowControlledLocal });
+                    currentUrl = nextUrl;
+                    if ([301, 302, 303].includes(status) && currentMethod !== 'GET' && currentMethod !== 'HEAD') {
+                        currentMethod = 'GET';
+                    }
+                    continue;
+                }
+                return route.fulfill({ response: apiResponse });
+            }
+
+            console.warn(`[analysisService] Aborted Playwright request exceeding ${MAX_REDIRECTS} redirects (${reqUrl})`);
+            return route.abort('failed');
+        } catch (ssrfErr) {
+            console.warn(`[analysisService] Aborted blocked Playwright request (${currentUrl}): ${ssrfErr.message}`);
+            return route.abort('blockedbyclient');
+        }
+    });
+}
+
+/**
+ * METHOD 1: Lightning Fast Performance Profile Scan
+ * Backward-compatible with analyzeUrlPerformanceOnly(url).
+ * Optional second argument `options` enables reproducible controlled experiments:
+ *   - viewport: { width, height } (default { width: 1280, height: 720 })
+ *   - waitUntil: 'domcontentloaded' | 'load' (default 'domcontentloaded')
+ *   - settleMs: number (default PERFORMANCE_SETTLE_MS)
+ *   - disableCache: boolean (default true)
+ *   - captureAssetDetails: boolean (default false)
+ */
+async function analyzeUrlPerformanceOnly(url, options = {}) {
+    const rootOrigin = new URL(url).origin;
+    const viewport = options.viewport || DEFAULT_DESKTOP_VIEWPORT;
+    const waitUntil = options.waitUntil || 'networkidle';
+    const settleMs = options.settleMs != null ? Number(options.settleMs) : PERFORMANCE_SETTLE_MS;
+    const disableCache = options.disableCache !== false;
+    const captureAssetDetails = Boolean(options.captureAssetDetails);
+
+    const browser = await chromium.launch(CHROMIUM_LAUNCH_OPTIONS);
+    const { context, page } = await createRealisticBrowserContext(browser, { viewport });
+
+    if (disableCache) {
+        try {
+            const cdp = await context.newCDPSession(page);
+            await cdp.send('Network.enable');
+            await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+        } catch (_) {}
+    }
+
+    let metrics = createEmptyNetworkMetrics();
+    let assetDetails = [];
+    let pendingSizeReads = [];
 
     page.on('response', (response) => {
         const task = (async () => {
@@ -145,24 +249,53 @@ async function analyzeUrlPerformanceOnly(url, options = {}) {
         pendingSizeReads.push(task);
     });
 
-    // Skip heavy streams — they slow the scan without affecting carbon metrics much.
-    await page.route('**/*', (route) => {
-        const type = route.request().resourceType();
-        if (type === 'media' || type === 'websocket' || type === 'eventsource') {
-            return route.abort();
-        }
-        return route.continue();
-    });
+    const allowControlledLocal = Boolean(options.allowControlledLocal);
+    const controlledAuthToken = options.controlledAuthToken || null;
+
+    await installPlaywrightSsrfGuard(page, { allowControlledLocal, controlledAuthToken });
 
     try {
-        await page.goto(url, {
-            waitUntil,
-            timeout: PERFORMANCE_GOTO_TIMEOUT_MS,
-        });
+        let mainResponse = null;
+        let firstNavError = null;
+        let usedRetryFallback = false;
+
+        try {
+            mainResponse = await page.goto(url, {
+                waitUntil,
+                timeout: PERFORMANCE_GOTO_TIMEOUT_MS,
+            });
+        } catch (navErr) {
+            firstNavError = navErr;
+        }
 
         // Fixed settle window for in-flight assets
         await new Promise((resolve) => setTimeout(resolve, settleMs));
         await Promise.allSettled(pendingSizeReads);
+
+        let mainStatus = mainResponse ? mainResponse.status() : 0;
+        const firstBlocked =
+            mainStatus >= 400 && metrics.totalRequests <= 3 && metrics.totalBytes < 32 * 1024;
+
+        if (firstNavError || firstBlocked || metrics.totalBytes <= 0) {
+            usedRetryFallback = true;
+            metrics = createEmptyNetworkMetrics();
+            assetDetails = [];
+            pendingSizeReads = [];
+
+            try {
+                mainResponse = await page.goto(url, {
+                    waitUntil: 'domcontentloaded',
+                    timeout: 25000,
+                });
+                mainStatus = mainResponse ? mainResponse.status() : 0;
+                await new Promise((resolve) => setTimeout(resolve, 2000));
+                await Promise.allSettled(pendingSizeReads);
+            } catch (retryErr) {
+                console.warn('[analysisService] Secondary domcontentloaded retry failed:', retryErr.message);
+                await Promise.allSettled(pendingSizeReads);
+                mainStatus = mainResponse ? mainResponse.status() : 0;
+            }
+        }
 
         const timingMetrics = await page.evaluate(() => {
             const [entry] = performance.getEntriesByType('navigation');
@@ -200,6 +333,14 @@ async function analyzeUrlPerformanceOnly(url, options = {}) {
         );
 
         const browserVersion = browser.version();
+        const blockedByHttpStatus =
+            mainStatus >= 400 && metrics.totalRequests <= 3 && metrics.totalBytes < 32 * 1024;
+        const emptyCapture = metrics.totalBytes <= 0 || blockedByHttpStatus;
+        const blockedReason = blockedByHttpStatus
+            ? `Target URL blocked automated capture (HTTP ${mainStatus}, ${metrics.totalBytes} B). Its firewall restricts live headless scanning — upload a .zip bundle in the Optimizer module instead.`
+            : metrics.totalBytes <= 0
+              ? 'Target URL returned 0 bytes (blocked automated capture or empty response). Upload a .zip bundle in the Optimizer module instead.'
+              : null;
 
         return {
             networkMetrics: {
@@ -232,10 +373,13 @@ async function analyzeUrlPerformanceOnly(url, options = {}) {
                 browserVersion,
                 headless: true,
                 viewport,
-                waitUntil,
-                settleMs,
+                waitUntil: usedRetryFallback ? 'domcontentloaded' : waitUntil,
+                settleMs: usedRetryFallback ? 2000 : settleMs,
                 disableCache,
             },
+            httpStatus: mainStatus,
+            blockedReason,
+            emptyCapture,
             ...(captureAssetDetails ? { assetDetails } : {}),
         };
     } finally {
@@ -246,7 +390,7 @@ async function analyzeUrlPerformanceOnly(url, options = {}) {
 /**
  * METHOD 2: Core SEO Engine & Crawler Audits (All Phase 2 Content Isolated Here)
  */
-async function analyzeUrlSeoSuite(url) {
+async function analyzeUrlSeoSuite(url, options = {}) {
     const rootOrigin = new URL(url).origin;
 
     // A. Lightweight HTTP work first — NO browser. Discovery, robots.txt and sitemap.xml are all
@@ -263,7 +407,11 @@ async function analyzeUrlSeoSuite(url) {
     // B. Browser is launched ONLY for metadata extraction (homepage + a small subset of pages).
     //    Rendering just a handful of pages keeps peak memory well under constrained host limits.
     const browser = await chromium.launch(CHROMIUM_LAUNCH_OPTIONS);
-    const page = await browser.newPage();
+    const { page } = await createRealisticBrowserContext(browser);
+    await installPlaywrightSsrfGuard(page, {
+        allowControlledLocal: Boolean(options.allowControlledLocal),
+        controlledAuthToken: options.controlledAuthToken || null,
+    });
 
     let masterSeoResult;
     try {

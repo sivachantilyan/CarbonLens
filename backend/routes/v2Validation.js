@@ -1,15 +1,25 @@
 // backend/routes/v2Validation.js
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
 const router = express.Router();
 const authenticateToken = require('../middleware/authMiddleware');
+const { signControlledPreviewToken } = require('../utils/previewToken');
 const {
     runBeforeAfterValidation,
     exportExperimentToCsv,
 } = require('../services/validationService');
 const {
+    getIsolatedOptimizedDir,
+    getIsolatedOriginalDir,
+    getIsolatedServePath,
+    getIsolatedOriginalServePath,
+} = require('../services/optimizationService');
+const {
     saveValidationExperiment,
     getValidationExperimentsByUser,
     getValidationExperimentById,
+    getOptimizationRunById,
 } = require('../services/v2DbService');
 
 function resolveControlledUrls(req) {
@@ -47,27 +57,85 @@ router.post('/run', authenticateToken, async (req, res) => {
             return res.status(400).json({ error: 'repetitions must be an integer between 1 and 10.' });
         }
 
-        const { originalUrl, optimizedUrl } = resolveControlledUrls(req);
+        let validatedRunId = null;
+        if (optimizationRunId != null && optimizationRunId !== '') {
+            const parsedRunId = Number(optimizationRunId);
+            if (!Number.isInteger(parsedRunId) || parsedRunId <= 0) {
+                return res.status(400).json({ error: 'optimizationRunId must be a positive integer.' });
+            }
+            const ownedRun = await getOptimizationRunById(userId, parsedRunId);
+            if (!ownedRun) {
+                return res.status(404).json({ error: 'Optimization run not found for this user.' });
+            }
+            validatedRunId = parsedRunId;
+        }
+
+        const urls = resolveControlledUrls(req);
+        let originalUrl = urls.originalUrl;
+        let optimizedUrl = urls.optimizedUrl;
+
+        let originalDir = null;
+        let optimizedDir = null;
+        let controlledAuthToken = null;
+        if (validatedRunId != null) {
+            const port = process.env.PORT || 5000;
+            const base = (process.env.CONTROLLED_SITE_BASE_URL || `http://127.0.0.1:${port}/controlled-site`).replace(
+                /\/+$/,
+                ''
+            );
+            const serverOrigin = base.replace(/\/controlled-site$/, '');
+
+            controlledAuthToken = signControlledPreviewToken(userId, validatedRunId, '30m');
+
+            const isolatedOrigDir = getIsolatedOriginalDir(userId, validatedRunId);
+            const isolatedDir = getIsolatedOptimizedDir(userId, validatedRunId);
+            const origEntryFile = ['index.html', 'index.htm'].find((f) => {
+                const p = path.join(isolatedOrigDir, f);
+                return fs.existsSync(p) && fs.statSync(p).isFile();
+            });
+            const optEntryFile = ['index.html', 'index.htm'].find((f) => {
+                const p = path.join(isolatedDir, f);
+                return fs.existsSync(p) && fs.statSync(p).isFile();
+            });
+
+            if (!origEntryFile || !optEntryFile) {
+                return res.status(400).json({
+                    error: `Optimization run #${validatedRunId} does not have isolated build artifacts on disk; cannot run validation.`,
+                });
+            }
+
+            originalDir = isolatedOrigDir;
+            originalUrl = `${serverOrigin}${getIsolatedOriginalServePath(userId, validatedRunId)}${origEntryFile}`;
+            optimizedDir = isolatedDir;
+            optimizedUrl = `${serverOrigin}${getIsolatedServePath(userId, validatedRunId)}${optEntryFile}`;
+        }
 
         const experiment = await runBeforeAfterValidation({
             originalUrl,
             optimizedUrl,
+            originalDir,
+            optimizedDir,
             repetitions: safeReps,
             experimentName: String(experimentName).slice(0, 180),
-            optimizationRunId: optimizationRunId ? Number(optimizationRunId) : null,
+            optimizationRunId: validatedRunId,
             userId,
             persistIndividualToAnalysis: true,
+            controlledAuthToken,
         });
 
         let experimentId = null;
+        let persistenceError = null;
         try {
             experimentId = await saveValidationExperiment(userId, experiment);
         } catch (dbErr) {
-            console.error('[v2Validation] Failed to persist validation experiment:', dbErr.message);
+            persistenceError = dbErr.message || 'Failed to persist validation experiment.';
+            console.error('[v2Validation] Failed to persist validation experiment:', persistenceError);
         }
 
         return res.status(201).json({
             status: 'COMPLETED',
+            persisted: experimentId !== null,
+            persistenceError,
             experiment: {
                 id: experimentId,
                 ...experiment,

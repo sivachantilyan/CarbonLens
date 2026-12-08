@@ -36,6 +36,41 @@ const CARBON_INTENSITY_GREEN = 312;
 const CARBON_INTENSITY_STANDARD = 442;
 const SCORE_DECAY_COEFFICIENT = 0.15;
 
+const GREEN_WEB_DIRECTORY_URL = 'https://www.thegreenwebfoundation.org/tools/directory/';
+
+const VERIFIED_GREEN_PROVIDERS = [
+    {
+        name: 'Google Cloud Platform',
+        tier: 'Cloud & Edge',
+        credential: '100% renewable energy match',
+        url: 'https://cloud.google.com/sustainability',
+    },
+    {
+        name: 'Cloudflare Pages / Workers',
+        tier: 'Cloud & Edge',
+        credential: 'Carbon-neutral global edge',
+        url: 'https://www.cloudflare.com/impact/',
+    },
+    {
+        name: 'GreenGeeks',
+        tier: 'Managed & Shared Hosting',
+        credential: '300% renewable energy match',
+        url: 'https://www.greengeeks.com/',
+    },
+    {
+        name: 'Kualo',
+        tier: 'Managed & Shared Hosting',
+        credential: '100% renewable energy, Green-e certified',
+        url: 'https://www.kualo.com/green-hosting',
+    },
+    {
+        name: 'DreamHost',
+        tier: 'Managed & Shared Hosting',
+        credential: '100% renewable energy / RECs',
+        url: 'https://www.dreamhost.com/',
+    },
+];
+
 function calculateGrade(score) {
     if (score >= 95) return 'A+';
     if (score >= 90) return 'A';
@@ -58,13 +93,23 @@ function isLocalOrPrivateHost(domain) {
     );
 }
 
+function createEmptyCaptureError(message = 'Target URL blocked automated capture or returned 0 bytes.') {
+    const err = new Error(message);
+    err.statusCode = 422;
+    err.code = 'EMPTY_CAPTURE';
+    return err;
+}
+
 /**
  * Pure, deterministic CarbonLens sustainability calculation engine.
  * Reused across live scans, What-if simulations, and Before-and-After validation.
  * Note: Energy and CO2 outputs are calculated estimates, not direct physical measurements.
  */
 function calculateSustainabilityMetrics({ totalBytes = 0, isGreenHost = false } = {}) {
-    const safeBytes = Math.max(0, Number(totalBytes) || 0);
+    const safeBytes = Number(totalBytes);
+    if (!Number.isFinite(safeBytes) || safeBytes <= 0) {
+        throw createEmptyCaptureError();
+    }
     const totalWeightMB = safeBytes / (1024 * 1024);
     const totalWeightGB = safeBytes / (1024 * 1024 * 1024);
     const green = Boolean(isGreenHost);
@@ -133,7 +178,10 @@ async function checkGreenHosting(url) {
  * @param {object} speedMetrics - speedMetrics from analyzeUrlPerformanceOnly()
  */
 async function normalizeAnalysisData(url, rawMetrics, speedMetrics = {}, options = {}) {
-    const totalBytes = Number(rawMetrics?.totalBytes) || 0;
+    const totalBytes = Number(rawMetrics?.totalBytes);
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+        throw createEmptyCaptureError();
+    }
 
     // Green Web API hosting check (can be pre-fetched in parallel with the browser scan)
     const isGreenHost =
@@ -155,6 +203,8 @@ async function normalizeAnalysisData(url, rawMetrics, speedMetrics = {}, options
         carbonIntensity: calc.carbonIntensity,
         co2EstimateGramsPrecise: calc.co2EstimateGramsPrecise,
         grade: calc.grade,
+        recommendedGreenProviders: calc.isGreenHost ? [] : VERIFIED_GREEN_PROVIDERS,
+        directoryUrl: calc.isGreenHost ? null : GREEN_WEB_DIRECTORY_URL,
 
         // Phase 3 Speed Metrics
         timeToFirstByteMs: Number(speedMetrics?.timeToFirstByteMs) || 0,
@@ -170,6 +220,9 @@ module.exports = {
     calculateSustainabilityMetrics,
     calculateGrade,
     extractDomain,
+    createEmptyCaptureError,
+    VERIFIED_GREEN_PROVIDERS,
+    GREEN_WEB_DIRECTORY_URL,
     ENERGY_KWH_PER_GB,
     CARBON_INTENSITY_GREEN,
     CARBON_INTENSITY_STANDARD,

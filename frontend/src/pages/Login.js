@@ -12,7 +12,11 @@ export default function Login() {
   const { loginSuccess } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const from = location.state?.from?.pathname || "/dashboard";
+  const targetUrl = location.state?.targetUrl || "";
+  const defaultDest = targetUrl
+    ? `/dashboard?url=${encodeURIComponent(targetUrl)}`
+    : "/dashboard";
+  const from = location.state?.from?.pathname || defaultDest;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -33,14 +37,17 @@ export default function Login() {
   };
 
   return (
-    <div className="max-w-md mx-auto px-4 py-10">
-      <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm">
-        <h1 className="text-2xl font-semibold mb-1">Welcome back</h1>
-        <p className="text-sm text-slate-500 mb-6">Log in to CarbonLens.</p>
+    <div className="max-w-md mx-auto px-4 py-14">
+      <div className="bg-[#FAF8F3] text-[#102B20] p-7 rounded-[2px] border-2 border-[#102B20]">
+        <p className="text-xs font-bold tracking-[0.14em] uppercase text-[#2E7D5B] mb-1">
+          CARBONLENS
+        </p>
+        <h1 className="font-display text-2xl font-normal tracking-tight mb-1">Welcome back</h1>
+        <p className="text-sm text-[#102B20]/70 mb-6">Sign in to your workspace.</p>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">
+            <label className="block text-sm font-medium text-[#102B20] mb-1">
               Email
             </label>
             <input
@@ -48,11 +55,11 @@ export default function Login() {
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-brand"
+              className="w-full px-3 py-2 bg-white border border-[#102B20]/20 rounded-md text-[#102B20] focus:outline-none focus:ring-2 focus:ring-[#194231]"
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">
+            <label className="block text-sm font-medium text-[#102B20] mb-1">
               Password
             </label>
             <input
@@ -60,7 +67,7 @@ export default function Login() {
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-brand"
+              className="w-full px-3 py-2 bg-white border border-[#102B20]/20 rounded-md text-[#102B20] focus:outline-none focus:ring-2 focus:ring-[#194231]"
             />
           </div>
 
@@ -69,15 +76,19 @@ export default function Login() {
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-2 rounded-md bg-brand text-white font-medium hover:bg-brand-dark disabled:opacity-60"
+            className="w-full py-2.5 rounded-md bg-[#102B20] text-[#FAF8F3] font-semibold hover:bg-[#194231] disabled:opacity-60 transition-colors"
           >
             {loading ? "Signing in..." : "Sign in"}
           </button>
         </form>
 
-        <p className="mt-4 text-sm text-slate-600">
+        <p className="mt-4 text-sm text-[#102B20]/75">
           No account?{" "}
-          <Link to="/register" className="text-brand hover:underline">
+          <Link
+            to="/register"
+            state={targetUrl ? { targetUrl } : undefined}
+            className="text-[#194231] font-semibold hover:underline"
+          >
             Register
           </Link>
         </p>

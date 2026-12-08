@@ -1,0 +1,185 @@
+{
+  "modelName": "CatBoost Carbon & Sustainability Predictor",
+  "modelType": "CatBoostRegressor (iterations=400, depth=6, learning_rate=0.05)",
+  "engine": "catboost",
+  "version": "v2.0.0-cbm",
+  "status": "ACTIVE",
+  "trained": true,
+  "trainedAt": "2026-12-06T08:58:22.136265+00:00",
+  "cbmModelPath": "backend/ml_models/catboost_carbon_v1.cbm",
+  "featureCount": 21,
+  "featureNames": [
+    "total_bytes",
+    "page_weight_mb",
+    "image_bytes",
+    "image_share_ratio",
+    "script_bytes",
+    "script_share_ratio",
+    "style_bytes",
+    "style_share_ratio",
+    "font_bytes",
+    "other_bytes",
+    "total_requests",
+    "third_party_requests",
+    "third_party_ratio",
+    "image_count",
+    "script_count",
+    "style_count",
+    "font_count",
+    "ttfb_ms",
+    "dom_content_loaded_ms",
+    "page_load_time_ms",
+    "is_green_host"
+  ],
+  "targetMethodology": "Multi-factor physical CO2e (wireline network transfer + non-linear JS/CSS client CPU execution + third-party concurrency overhead + origin TTFB compute cost) scaled by regional green/standard grid intensity.",
+  "datasetSummary": {
+    "realDbSamples": 45,
+    "calibratedBenchmarkSamples": 1200,
+    "totalSamples": 1245,
+    "uniqueDomainGroups": 345,
+    "cvStrategy": "5-fold GroupKFold (grouped by normalized domain/profile)",
+    "seed": 42
+  },
+  "hyperparameters": {
+    "iterations": 400,
+    "depth": 6,
+    "learning_rate": 0.05,
+    "loss_function": "RMSE"
+  },
+  "evaluationMetrics": {
+    "MAE": 0.004499,
+    "RMSE": 0.012713,
+    "R2": 0.994,
+    "crossValidationFolds": 5,
+    "sampleCount": 1245,
+    "status": "EVALUATED"
+  },
+  "featureImportances": [
+    {
+      "feature": "total_bytes",
+      "unit": "bytes",
+      "treeImportance": 34.0903,
+      "importancePct": 34.09
+    },
+    {
+      "feature": "page_weight_mb",
+      "unit": "MB",
+      "treeImportance": 22.7394,
+      "importancePct": 22.74
+    },
+    {
+      "feature": "is_green_host",
+      "unit": "0 | 1",
+      "treeImportance": 10.9745,
+      "importancePct": 10.97
+    },
+    {
+      "feature": "page_load_time_ms",
+      "unit": "ms",
+      "treeImportance": 9.2966,
+      "importancePct": 9.3
+    },
+    {
+      "feature": "image_bytes",
+      "unit": "bytes",
+      "treeImportance": 6.3186,
+      "importancePct": 6.32
+    },
+    {
+      "feature": "font_bytes",
+      "unit": "bytes",
+      "treeImportance": 4.7266,
+      "importancePct": 4.73
+    },
+    {
+      "feature": "script_bytes",
+      "unit": "bytes",
+      "treeImportance": 3.7278,
+      "importancePct": 3.73
+    },
+    {
+      "feature": "other_bytes",
+      "unit": "bytes",
+      "treeImportance": 1.2629,
+      "importancePct": 1.26
+    },
+    {
+      "feature": "script_share_ratio",
+      "unit": "ratio [0..1]",
+      "treeImportance": 1.2524,
+      "importancePct": 1.25
+    },
+    {
+      "feature": "script_count",
+      "unit": "count",
+      "treeImportance": 1.0712,
+      "importancePct": 1.07
+    },
+    {
+      "feature": "style_bytes",
+      "unit": "bytes",
+      "treeImportance": 1.0421,
+      "importancePct": 1.04
+    },
+    {
+      "feature": "dom_content_loaded_ms",
+      "unit": "ms",
+      "treeImportance": 0.6177,
+      "importancePct": 0.62
+    },
+    {
+      "feature": "style_count",
+      "unit": "count",
+      "treeImportance": 0.5557,
+      "importancePct": 0.56
+    },
+    {
+      "feature": "third_party_ratio",
+      "unit": "ratio [0..1]",
+      "treeImportance": 0.4614,
+      "importancePct": 0.46
+    },
+    {
+      "feature": "image_count",
+      "unit": "count",
+      "treeImportance": 0.4115,
+      "importancePct": 0.41
+    },
+    {
+      "feature": "image_share_ratio",
+      "unit": "ratio [0..1]",
+      "treeImportance": 0.3555,
+      "importancePct": 0.36
+    },
+    {
+      "feature": "ttfb_ms",
+      "unit": "ms",
+      "treeImportance": 0.2587,
+      "importancePct": 0.26
+    },
+    {
+      "feature": "style_share_ratio",
+      "unit": "ratio [0..1]",
+      "treeImportance": 0.2535,
+      "importancePct": 0.25
+    },
+    {
+      "feature": "third_party_requests",
+      "unit": "count",
+      "treeImportance": 0.2342,
+      "importancePct": 0.23
+    },
+    {
+      "feature": "font_count",
+      "unit": "count",
+      "treeImportance": 0.1832,
+      "importancePct": 0.18
+    },
+    {
+      "feature": "total_requests",
+      "unit": "count",
+      "treeImportance": 0.1662,
+      "importancePct": 0.17
+    }
+  ]
+}

@@ -200,6 +200,36 @@ function safePctImprovement(baselineVal, simulatedVal) {
     return Number((((baselineVal - simulatedVal) / baselineVal) * 100).toFixed(2));
 }
 
+function extractTopHeavyAssetsFromRow(row, limit = 5) {
+    const candidates =
+        row?.analysis_payload?.PHASE_1_RAW_SOCKET_INTERCEPTION?.TOP_HEAVY_ASSETS ||
+        row?.analysis_payload?.assetDetails ||
+        row?.topHeavyAssets ||
+        row?.assetDetails ||
+        [];
+    if (!Array.isArray(candidates) || candidates.length === 0) return [];
+    return candidates
+        .filter((item) => item && Number(item.bytes) > 0)
+        .slice()
+        .sort((a, b) => Number(b.bytes) - Number(a.bytes))
+        .slice(0, limit)
+        .map((item) => {
+            let filename = item.filename || item.name || item.url || 'asset';
+            if (!item.filename && item.url) {
+                try {
+                    const u = new URL(item.url);
+                    filename = u.pathname.split('/').filter(Boolean).pop() || u.hostname;
+                } catch (_) {}
+            }
+            return {
+                url: item.url || '',
+                filename,
+                resourceType: item.resourceType || item.type || 'other',
+                bytes: Number(item.bytes),
+            };
+        });
+}
+
 /**
  * Extracts and reconciles baseline measurements from a real scan record.
  */
@@ -263,6 +293,7 @@ function extractBaselineFromAnalysisRow(row) {
     const isGreenHost = Boolean(row.is_green_host ?? row.isGreenHost ?? false);
 
     const calc = calculateSustainabilityMetrics({ totalBytes, isGreenHost });
+    const topHeavyAssets = extractTopHeavyAssetsFromRow(row, 5);
 
     return {
         analysisId: row.id ?? row.analysisId ?? null,
@@ -287,6 +318,7 @@ function extractBaselineFromAnalysisRow(row) {
         carbonScore: calc.carbonScore,
         grade: calc.grade,
         carbonIntensity: calc.carbonIntensity,
+        topHeavyAssets,
     };
 }
 
@@ -322,65 +354,60 @@ function runWhatIfSimulation(baselineInput, scenarioInput = {}, options = {}) {
     const scenarioBreakdown = {};
 
     // --- Scenario A: Images ---
-    let imgEffective = { rawEffectivePct: 0, effectiveReductionPct: 0, capApplied: false };
-    if (enabledScenarios.imageOptimization) {
-        const cfg = scenarioInput.imageOptimization || {};
-        const defs = SCENARIO_CATALOG.imageOptimization.techniques;
-        const vals = {
-            compressionPct: validatePercentage(cfg.compressionPct ?? defs.compressionPct.defaultPct, 'imageOptimization.compressionPct', defs.compressionPct.minPct, defs.compressionPct.maxPct),
-            webpConversionPct: validatePercentage(cfg.webpConversionPct ?? defs.webpConversionPct.defaultPct, 'imageOptimization.webpConversionPct', defs.webpConversionPct.minPct, defs.webpConversionPct.maxPct),
-            responsiveDeliveryPct: validatePercentage(cfg.responsiveDeliveryPct ?? defs.responsiveDeliveryPct.defaultPct, 'imageOptimization.responsiveDeliveryPct', defs.responsiveDeliveryPct.minPct, defs.responsiveDeliveryPct.maxPct),
-            removeUnusedImagesPct: validatePercentage(cfg.removeUnusedImagesPct ?? defs.removeUnusedImagesPct.defaultPct, 'imageOptimization.removeUnusedImagesPct', defs.removeUnusedImagesPct.minPct, defs.removeUnusedImagesPct.maxPct),
-        };
-        imgEffective = computeCompoundedReductionPct(vals, SCENARIO_CATALOG.imageOptimization.maxCombinedReductionPct);
-        validatedAssumptions.imageOptimization = { ...vals, ...imgEffective };
-    }
+    const imgCfg = scenarioInput.imageOptimization || {};
+    const imgDefs = SCENARIO_CATALOG.imageOptimization.techniques;
+    const imgVals = {
+        compressionPct: validatePercentage(imgCfg.compressionPct ?? imgDefs.compressionPct.defaultPct, 'imageOptimization.compressionPct', imgDefs.compressionPct.minPct, imgDefs.compressionPct.maxPct),
+        webpConversionPct: validatePercentage(imgCfg.webpConversionPct ?? imgDefs.webpConversionPct.defaultPct, 'imageOptimization.webpConversionPct', imgDefs.webpConversionPct.minPct, imgDefs.webpConversionPct.maxPct),
+        responsiveDeliveryPct: validatePercentage(imgCfg.responsiveDeliveryPct ?? imgDefs.responsiveDeliveryPct.defaultPct, 'imageOptimization.responsiveDeliveryPct', imgDefs.responsiveDeliveryPct.minPct, imgDefs.responsiveDeliveryPct.maxPct),
+        removeUnusedImagesPct: validatePercentage(imgCfg.removeUnusedImagesPct ?? imgDefs.removeUnusedImagesPct.defaultPct, 'imageOptimization.removeUnusedImagesPct', imgDefs.removeUnusedImagesPct.minPct, imgDefs.removeUnusedImagesPct.maxPct),
+    };
+    const imgEffective = enabledScenarios.imageOptimization
+        ? computeCompoundedReductionPct(imgVals, SCENARIO_CATALOG.imageOptimization.maxCombinedReductionPct)
+        : { rawEffectivePct: 0, effectiveReductionPct: 0, capApplied: false };
+    validatedAssumptions.imageOptimization = { ...imgVals, ...imgEffective };
 
     // --- Scenario B: JavaScript ---
-    let jsEffective = { rawEffectivePct: 0, effectiveReductionPct: 0, capApplied: false };
-    if (enabledScenarios.javascriptOptimization) {
-        const cfg = scenarioInput.javascriptOptimization || {};
-        const defs = SCENARIO_CATALOG.javascriptOptimization.techniques;
-        const vals = {
-            minificationPct: validatePercentage(cfg.minificationPct ?? defs.minificationPct.defaultPct, 'javascriptOptimization.minificationPct', defs.minificationPct.minPct, defs.minificationPct.maxPct),
-            unusedJsReductionPct: validatePercentage(cfg.unusedJsReductionPct ?? defs.unusedJsReductionPct.defaultPct, 'javascriptOptimization.unusedJsReductionPct', defs.unusedJsReductionPct.minPct, defs.unusedJsReductionPct.maxPct),
-            codeSplittingPct: validatePercentage(cfg.codeSplittingPct ?? defs.codeSplittingPct.defaultPct, 'javascriptOptimization.codeSplittingPct', defs.codeSplittingPct.minPct, defs.codeSplittingPct.maxPct),
-            removeUnnecessaryScriptsPct: validatePercentage(cfg.removeUnnecessaryScriptsPct ?? defs.removeUnnecessaryScriptsPct.defaultPct, 'javascriptOptimization.removeUnnecessaryScriptsPct', defs.removeUnnecessaryScriptsPct.minPct, defs.removeUnnecessaryScriptsPct.maxPct),
-        };
-        jsEffective = computeCompoundedReductionPct(vals, SCENARIO_CATALOG.javascriptOptimization.maxCombinedReductionPct);
-        validatedAssumptions.javascriptOptimization = { ...vals, ...jsEffective };
-    }
+    const jsCfg = scenarioInput.javascriptOptimization || {};
+    const jsDefs = SCENARIO_CATALOG.javascriptOptimization.techniques;
+    const jsVals = {
+        minificationPct: validatePercentage(jsCfg.minificationPct ?? jsDefs.minificationPct.defaultPct, 'javascriptOptimization.minificationPct', jsDefs.minificationPct.minPct, jsDefs.minificationPct.maxPct),
+        unusedJsReductionPct: validatePercentage(jsCfg.unusedJsReductionPct ?? jsDefs.unusedJsReductionPct.defaultPct, 'javascriptOptimization.unusedJsReductionPct', jsDefs.unusedJsReductionPct.minPct, jsDefs.unusedJsReductionPct.maxPct),
+        codeSplittingPct: validatePercentage(jsCfg.codeSplittingPct ?? jsDefs.codeSplittingPct.defaultPct, 'javascriptOptimization.codeSplittingPct', jsDefs.codeSplittingPct.minPct, jsDefs.codeSplittingPct.maxPct),
+        removeUnnecessaryScriptsPct: validatePercentage(jsCfg.removeUnnecessaryScriptsPct ?? jsDefs.removeUnnecessaryScriptsPct.defaultPct, 'javascriptOptimization.removeUnnecessaryScriptsPct', jsDefs.removeUnnecessaryScriptsPct.minPct, jsDefs.removeUnnecessaryScriptsPct.maxPct),
+    };
+    const jsEffective = enabledScenarios.javascriptOptimization
+        ? computeCompoundedReductionPct(jsVals, SCENARIO_CATALOG.javascriptOptimization.maxCombinedReductionPct)
+        : { rawEffectivePct: 0, effectiveReductionPct: 0, capApplied: false };
+    validatedAssumptions.javascriptOptimization = { ...jsVals, ...jsEffective };
 
     // --- Scenario C: CSS ---
-    let cssEffective = { rawEffectivePct: 0, effectiveReductionPct: 0, capApplied: false };
-    if (enabledScenarios.cssOptimization) {
-        const cfg = scenarioInput.cssOptimization || {};
-        const defs = SCENARIO_CATALOG.cssOptimization.techniques;
-        const vals = {
-            minificationPct: validatePercentage(cfg.minificationPct ?? defs.minificationPct.defaultPct, 'cssOptimization.minificationPct', defs.minificationPct.minPct, defs.minificationPct.maxPct),
-            unusedCssReductionPct: validatePercentage(cfg.unusedCssReductionPct ?? defs.unusedCssReductionPct.defaultPct, 'cssOptimization.unusedCssReductionPct', defs.unusedCssReductionPct.minPct, defs.unusedCssReductionPct.maxPct),
-            stylesheetConsolidationPct: validatePercentage(cfg.stylesheetConsolidationPct ?? defs.stylesheetConsolidationPct.defaultPct, 'cssOptimization.stylesheetConsolidationPct', defs.stylesheetConsolidationPct.minPct, defs.stylesheetConsolidationPct.maxPct),
-        };
-        cssEffective = computeCompoundedReductionPct(vals, SCENARIO_CATALOG.cssOptimization.maxCombinedReductionPct);
-        validatedAssumptions.cssOptimization = { ...vals, ...cssEffective };
-    }
+    const cssCfg = scenarioInput.cssOptimization || {};
+    const cssDefs = SCENARIO_CATALOG.cssOptimization.techniques;
+    const cssVals = {
+        minificationPct: validatePercentage(cssCfg.minificationPct ?? cssDefs.minificationPct.defaultPct, 'cssOptimization.minificationPct', cssDefs.minificationPct.minPct, cssDefs.minificationPct.maxPct),
+        unusedCssReductionPct: validatePercentage(cssCfg.unusedCssReductionPct ?? cssDefs.unusedCssReductionPct.defaultPct, 'cssOptimization.unusedCssReductionPct', cssDefs.unusedCssReductionPct.minPct, cssDefs.unusedCssReductionPct.maxPct),
+        stylesheetConsolidationPct: validatePercentage(cssCfg.stylesheetConsolidationPct ?? cssDefs.stylesheetConsolidationPct.defaultPct, 'cssOptimization.stylesheetConsolidationPct', cssDefs.stylesheetConsolidationPct.minPct, cssDefs.stylesheetConsolidationPct.maxPct),
+    };
+    const cssEffective = enabledScenarios.cssOptimization
+        ? computeCompoundedReductionPct(cssVals, SCENARIO_CATALOG.cssOptimization.maxCombinedReductionPct)
+        : { rawEffectivePct: 0, effectiveReductionPct: 0, capApplied: false };
+    validatedAssumptions.cssOptimization = { ...cssVals, ...cssEffective };
 
     // --- Scenario D: Resources & Requests ---
     // To strictly prevent double-counting with Scenarios A/B/C:
     //   - `thirdPartyReductionPct` reduces thirdPartyRequests count
     //   - `httpRequestReductionPct` reduces remaining non-third-party requests (compounded cleanly)
     //   - `resourceLoadingOptimizationPct` applies ONLY to `otherBytes` (HTML/JSON/misc payloads NOT already reduced by A/B/C)
-    let reqVals = null;
-    if (enabledScenarios.resourceRequestOptimization) {
-        const cfg = scenarioInput.resourceRequestOptimization || {};
-        const defs = SCENARIO_CATALOG.resourceRequestOptimization.techniques;
-        reqVals = {
-            httpRequestReductionPct: validatePercentage(cfg.httpRequestReductionPct ?? defs.httpRequestReductionPct.defaultPct, 'resourceRequestOptimization.httpRequestReductionPct', defs.httpRequestReductionPct.minPct, defs.httpRequestReductionPct.maxPct),
-            thirdPartyReductionPct: validatePercentage(cfg.thirdPartyReductionPct ?? defs.thirdPartyReductionPct.defaultPct, 'resourceRequestOptimization.thirdPartyReductionPct', defs.thirdPartyReductionPct.minPct, defs.thirdPartyReductionPct.maxPct),
-            resourceLoadingOptimizationPct: validatePercentage(cfg.resourceLoadingOptimizationPct ?? defs.resourceLoadingOptimizationPct.defaultPct, 'resourceRequestOptimization.resourceLoadingOptimizationPct', defs.resourceLoadingOptimizationPct.minPct, defs.resourceLoadingOptimizationPct.maxPct),
-        };
-        validatedAssumptions.resourceRequestOptimization = { ...reqVals };
-    }
+    const reqCfg = scenarioInput.resourceRequestOptimization || {};
+    const reqDefs = SCENARIO_CATALOG.resourceRequestOptimization.techniques;
+    const allReqVals = {
+        httpRequestReductionPct: validatePercentage(reqCfg.httpRequestReductionPct ?? reqDefs.httpRequestReductionPct.defaultPct, 'resourceRequestOptimization.httpRequestReductionPct', reqDefs.httpRequestReductionPct.minPct, reqDefs.httpRequestReductionPct.maxPct),
+        thirdPartyReductionPct: validatePercentage(reqCfg.thirdPartyReductionPct ?? reqDefs.thirdPartyReductionPct.defaultPct, 'resourceRequestOptimization.thirdPartyReductionPct', reqDefs.thirdPartyReductionPct.minPct, reqDefs.thirdPartyReductionPct.maxPct),
+        resourceLoadingOptimizationPct: validatePercentage(reqCfg.resourceLoadingOptimizationPct ?? reqDefs.resourceLoadingOptimizationPct.defaultPct, 'resourceRequestOptimization.resourceLoadingOptimizationPct', reqDefs.resourceLoadingOptimizationPct.minPct, reqDefs.resourceLoadingOptimizationPct.maxPct),
+    };
+    validatedAssumptions.resourceRequestOptimization = { ...allReqVals };
+    const reqVals = enabledScenarios.resourceRequestOptimization ? allReqVals : null;
 
     // Calculate simulated category bytes (strictly non-negative, integer bytes)
     const imageBytesSaved = Math.min(
@@ -525,10 +552,14 @@ function runWhatIfSimulation(baselineInput, scenarioInput = {}, options = {}) {
         disclaimer:
             'SIMULATED / HYPOTHETICAL RESULTS: Projected outcomes are computed from real baseline scan measurements using configurable optimization assumptions and the documented CarbonLens estimation methodology. No live website was modified.',
         baselineAnalysisId: baseline.analysisId,
-        targetUrl: baseline.targetUrl,
-        simulationName: options.simulationName || 'Custom What-if Optimization Simulation',
+        targetUrl: String(baseline.targetUrl || 'unknown').trim().slice(0, 512),
+        simulationName:
+            String(options.simulationName || 'Custom What-if Optimization Simulation')
+                .trim()
+                .slice(0, 200) || 'Custom What-if Optimization Simulation',
         scenarioConfig: enabledScenarios,
         assumptions: validatedAssumptions,
+        topHeavyAssets: baseline.topHeavyAssets || [],
         baseline,
         simulated,
         comparison,

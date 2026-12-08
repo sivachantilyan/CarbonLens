@@ -77,18 +77,22 @@ router.post('/analyze', authenticateToken, async (req, res) => {
         const report = await runSustainabilityAgent(inputPayload);
 
         let reportId = null;
+        let persistenceError = null;
         try {
             reportId = await saveAgentReport(userId, {
                 ...report,
                 analysisId: resolvedAnalysisId,
             });
         } catch (dbErr) {
-            console.error('[v2Agent] Failed to persist agent report:', dbErr.message);
+            persistenceError = dbErr.message || 'Database persistence failed.';
+            console.error('[v2Agent] Failed to persist agent report:', persistenceError);
         }
 
         return res.status(200).json({
             status: 'OK',
             cached: false,
+            persisted: reportId !== null,
+            persistenceError,
             report: {
                 id: reportId,
                 ...report,

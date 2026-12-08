@@ -12,6 +12,7 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "adm-zip": "^0.6.1",
     "axios": "^1.18.1",
     "bcryptjs": "^3.0.3",
     "clean-css": "^5.3.3",
@@ -19,12 +20,17 @@
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "express-rate-limit": "^8.7.5",
     "fast-xml-parser": "^5.9.3",
+    "helmet": "^8.3.0",
+    "html-minifier-terser": "^7.2.0",
     "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
     "mysql2": "^3.22.5",
     "openai": "^6.45.0",
     "playwright": "^1.61.1",
     "sharp": "^0.35.5",
+    "svgo": "^4.1.0",
     "terser": "^5.51.4"
   }
 }

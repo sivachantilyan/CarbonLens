@@ -118,6 +118,14 @@ async function ensureV2Tables() {
     for (const sql of statements) {
         await dbPool.execute(sql);
     }
+
+    try {
+        await dbPool.execute(
+            `ALTER TABLE sustainability_agent_reports MODIFY COLUMN fallback_reason TEXT NULL`
+        );
+    } catch (alterErr) {
+        console.warn('[v2DbService] fallback_reason TEXT alter skipped:', alterErr.message);
+    }
 }
 
 /**
@@ -145,6 +153,12 @@ async function getRawAnalysisRow(userId, analysisId) {
 // ---------- Module 1: AI Sustainability Agent Reports ----------
 
 async function saveAgentReport(userId, report) {
+    const safeUrl = String(report.targetUrl || 'unknown').slice(0, 512);
+    const safeModel = report.modelName ? String(report.modelName).slice(0, 128) : null;
+    const safeFallbackReason = report.fallbackReason
+        ? String(report.fallbackReason)
+        : null;
+
     const [result] = await dbPool.execute(
         `INSERT INTO sustainability_agent_reports (
             analysis_id, user_id, target_url, generation_mode, model_name,
@@ -153,13 +167,13 @@ async function saveAgentReport(userId, report) {
         [
             report.analysisId || null,
             userId,
-            report.targetUrl || 'unknown',
+            safeUrl,
             report.generationMode || 'gemini',
-            report.modelName || null,
+            safeModel,
             report.overallAssessment || '',
             JSON.stringify(report.scanEvidence || {}),
             JSON.stringify(report.recommendations || []),
-            report.fallbackReason || null,
+            safeFallbackReason,
         ]
     );
     return result.insertId;
@@ -183,7 +197,7 @@ function hydrateAgentReport(row) {
 }
 
 async function getAgentReportsByUser(userId, limit = 20) {
-    const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 20)));
     const [rows] = await dbPool.execute(
         `SELECT * FROM sustainability_agent_reports
          WHERE user_id = ?
@@ -208,6 +222,10 @@ async function getLatestAgentReportForAnalysis(userId, analysisId) {
 // ---------- Module 2: Optimization Simulations ----------
 
 async function saveSimulation(userId, sim) {
+    const safeTargetUrl = String(sim.targetUrl || 'unknown').trim().slice(0, 512) || 'unknown';
+    const safeSimulationName =
+        String(sim.simulationName || 'Custom Optimization Simulation').trim().slice(0, 200) ||
+        'Custom Optimization Simulation';
     const [result] = await dbPool.execute(
         `INSERT INTO optimization_simulations (
             baseline_analysis_id, user_id, target_url, simulation_name,
@@ -217,8 +235,8 @@ async function saveSimulation(userId, sim) {
         [
             sim.baselineAnalysisId || null,
             userId,
-            sim.targetUrl || 'unknown',
-            sim.simulationName || 'Custom Optimization Simulation',
+            safeTargetUrl,
+            safeSimulationName,
             JSON.stringify(sim.scenarioConfig || {}),
             JSON.stringify(sim.assumptions || {}),
             JSON.stringify(sim.baseline || {}),
@@ -231,6 +249,7 @@ async function saveSimulation(userId, sim) {
 
 function hydrateSimulation(row) {
     if (!row) return null;
+    const baseline = parseJson(row.baseline_metrics_json, {});
     return {
         id: row.id,
         baselineAnalysisId: row.baseline_analysis_id,
@@ -240,7 +259,8 @@ function hydrateSimulation(row) {
         resultType: 'SIMULATED / HYPOTHETICAL RESULTS',
         scenarioConfig: parseJson(row.scenario_config_json, {}),
         assumptions: parseJson(row.assumptions_json, {}),
-        baseline: parseJson(row.baseline_metrics_json, {}),
+        topHeavyAssets: baseline?.topHeavyAssets || [],
+        baseline,
         simulated: parseJson(row.simulated_metrics_json, {}),
         comparison: parseJson(row.comparison_json, {}),
         createdAt: row.created_at,
@@ -248,7 +268,7 @@ function hydrateSimulation(row) {
 }
 
 async function getSimulationsByUser(userId, limit = 25) {
-    const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 100);
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 25)));
     const [rows] = await dbPool.execute(
         `SELECT * FROM optimization_simulations
          WHERE user_id = ?
@@ -281,6 +301,58 @@ async function getLatestSimulationForAnalysis(userId, analysisId) {
 }
 
 // ---------- Module 3: Actual Website Optimization Runs ----------
+
+async function createPendingOptimizationRun(userId, selectedOperations = {}, siteName = 'controlled-test-website') {
+    const [result] = await dbPool.execute(
+        `INSERT INTO optimization_runs (
+            user_id, site_name, status, selected_operations_json,
+            summary_json, operations_log_json, errors_json
+        ) VALUES (?, ?, 'PENDING', ?, '{}', '[]', '[]')`,
+        [userId, siteName, JSON.stringify(selectedOperations || {})]
+    );
+    return result.insertId;
+}
+
+async function updateOptimizationRunResult(userId, runId, run) {
+    await dbPool.execute(
+        `UPDATE optimization_runs
+         SET site_name = ?,
+             status = ?,
+             selected_operations_json = ?,
+             summary_json = ?,
+             operations_log_json = ?,
+             errors_json = ?,
+             completed_at = NOW()
+         WHERE id = ? AND user_id = ?`,
+        [
+            run.siteName || 'controlled-test-website',
+            run.status || 'COMPLETED',
+            JSON.stringify(run.selectedOperations || {}),
+            JSON.stringify(run.summary || {}),
+            JSON.stringify(run.operations || []),
+            JSON.stringify(run.errors || []),
+            runId,
+            userId,
+        ]
+    );
+    return runId;
+}
+
+async function saveOptimizationBrowserTelemetry(userId, runId, browserTelemetry) {
+    const existing = await getOptimizationRunById(userId, runId);
+    if (!existing) return null;
+    const updatedSummary = {
+        ...(existing.summary || {}),
+        browserTelemetry,
+    };
+    await dbPool.execute(
+        `UPDATE optimization_runs
+         SET summary_json = ?
+         WHERE id = ? AND user_id = ?`,
+        [JSON.stringify(updatedSummary), runId, userId]
+    );
+    return updatedSummary;
+}
 
 async function saveOptimizationRun(userId, run) {
     const [result] = await dbPool.execute(
@@ -318,7 +390,7 @@ function hydrateOptimizationRun(row) {
 }
 
 async function getOptimizationRunsByUser(userId, limit = 20) {
-    const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 20)));
     const [rows] = await dbPool.execute(
         `SELECT * FROM optimization_runs
          WHERE user_id = ?
@@ -486,7 +558,7 @@ function hydrateValidationScanRow(row) {
 }
 
 async function getValidationExperimentsByUser(userId, limit = 20) {
-    const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 20)));
     const [rows] = await dbPool.execute(
         `SELECT * FROM validation_experiments
          WHERE user_id = ?
@@ -527,6 +599,9 @@ module.exports = {
     getSimulationById,
     getLatestSimulationForAnalysis,
     saveOptimizationRun,
+    createPendingOptimizationRun,
+    updateOptimizationRunResult,
+    saveOptimizationBrowserTelemetry,
     getOptimizationRunsByUser,
     getOptimizationRunById,
     saveValidationExperiment,

@@ -1,8 +1,13 @@
 // backend/services/crawlerService.js
+const http = require('http');
+const https = require('https');
 const axios = require('axios');
 const { XMLParser } = require('fast-xml-parser');
+const { validatePublicHttpUrl, ssrfSafeLookup } = require('../utils/urlValidator');
 
 const xmlParser = new XMLParser({ ignoreAttributes: true });
+const ssrfHttpAgent = new http.Agent({ lookup: ssrfSafeLookup });
+const ssrfHttpsAgent = new https.Agent({ lookup: ssrfSafeLookup });
 
 // Lightweight HTTP fetching (no browser) keeps memory tiny on constrained hosts.
 const REQUEST_HEADERS = {
@@ -15,17 +20,37 @@ const REQUEST_HEADERS = {
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 
 async function fetchResource(url, timeout = 8000) {
-    return axios.get(url, {
-        timeout,
-        headers: REQUEST_HEADERS,
-        responseType: 'text',
-        maxRedirects: 5,
-        maxContentLength: MAX_RESPONSE_BYTES,
-        maxBodyLength: MAX_RESPONSE_BYTES,
-        // Inspect status codes ourselves instead of throwing on 4xx/5xx.
-        validateStatus: () => true,
-        transitional: { clarifyTimeoutError: true },
-    });
+    const MAX_REDIRECTS = 5;
+    let currentUrl = url;
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        await validatePublicHttpUrl(currentUrl);
+
+        const response = await axios.get(currentUrl, {
+            timeout,
+            headers: REQUEST_HEADERS,
+            responseType: 'text',
+            maxRedirects: 0,
+            httpAgent: ssrfHttpAgent,
+            httpsAgent: ssrfHttpsAgent,
+            maxContentLength: MAX_RESPONSE_BYTES,
+            maxBodyLength: MAX_RESPONSE_BYTES,
+            validateStatus: () => true,
+            transitional: { clarifyTimeoutError: true },
+        });
+
+        const isRedirect = [301, 302, 303, 307, 308].includes(response.status);
+        const location = response.headers?.location;
+        if (!isRedirect || !location) {
+            return response;
+        }
+
+        const nextUrl = new URL(location, currentUrl).href;
+        await validatePublicHttpUrl(nextUrl);
+        currentUrl = nextUrl;
+    }
+
+    throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS}) while fetching ${url}`);
 }
 
 // Static asset/document extensions that are not crawlable "pages" — skip so we don't fetch big
@@ -127,6 +152,7 @@ async function auditSitemapXml(sitemapUrl, depth = 0) {
     const urls = [];
 
     try {
+        await validatePublicHttpUrl(sitemapUrl);
         const response = await fetchResource(sitemapUrl, 8000);
 
         if (response.status === 200) {
@@ -149,6 +175,12 @@ async function auditSitemapXml(sitemapUrl, depth = 0) {
                 for (const child of children) {
                     const childUrl = locOf(child);
                     if (!childUrl) continue;
+                    try {
+                        await validatePublicHttpUrl(String(childUrl).trim());
+                    } catch (ssrfErr) {
+                        console.warn(`crawlerService: Blocked child sitemap URL (${childUrl}): ${ssrfErr.message}`);
+                        continue;
+                    }
                     const childResult = await auditSitemapXml(childUrl, depth + 1);
                     if (childResult.urls && childResult.urls.length) urls.push(...childResult.urls);
                 }

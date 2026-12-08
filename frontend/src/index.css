@@ -2,12 +2,230 @@
 @tailwind components;
 @tailwind utilities;
 
-html, body, #root {
+:root,
+[data-ui-theme="classic"] {
+  --bg-primary: #0b2118;
+  --surface-card: #faf8f3;
+  --surface-dark: #123024;
+  --text-primary: #faf8f3;
+  --text-muted: #d1fae5;
+  --accent-green: #6ee7b7;
+  --surface-tint-pink: #f2efe7;
+  --surface-tint-orange: #f2efe7;
+  --border-color: #1e4a36;
+}
+
+[data-ui-theme="mozilla"] {
+  --bg-primary: #fafafa;
+  --surface-card: #ffffff;
+  --surface-dark: #161616;
+  --text-primary: #161616;
+  --text-muted: #414141;
+  --accent-green: #00d230;
+  --surface-tint-pink: #fff1f8;
+  --surface-tint-orange: #faf0e6;
+  --border-color: #161616;
+}
+
+html,
+body,
+#root {
   height: 100%;
 }
+
 html {
   scroll-behavior: smooth;
 }
+
 body {
-  @apply bg-slate-50 text-slate-900 antialiased;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: "Fraunces", Georgia, serif;
+}
+
+.font-metric {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Mozilla Editorial Design System Overrides (only active when data-ui-theme="mozilla") */
+[data-ui-theme="mozilla"] body {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: "Mozilla Text", "Inter", system-ui, -apple-system, sans-serif;
+}
+
+[data-ui-theme="mozilla"] .cl-app-shell {
+  background-color: var(--bg-primary) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-ui-theme="mozilla"] .font-display {
+  font-family: "Mozilla Headline", "Space Grotesk", system-ui, sans-serif;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+[data-ui-theme="mozilla"] .cl-navbar {
+  background-color: #161616 !important;
+  border-bottom: 1px solid #161616 !important;
+}
+
+[data-ui-theme="mozilla"] .cl-navbar .border-\[\#6EE7B7\] {
+  border-color: #00d230 !important;
+}
+
+[data-ui-theme="mozilla"] .cl-navbar .border-\[\#285943\],
+[data-ui-theme="mozilla"] .cl-navbar .border-\[\#1E4A36\] {
+  border-color: #4a4a4a !important;
+}
+
+[data-ui-theme="mozilla"] .cl-navbar .bg-\[\#123024\] {
+  background-color: #242424 !important;
+}
+
+[data-ui-theme="mozilla"] .cl-navbar .text-\[\#86EFAC\],
+[data-ui-theme="mozilla"] .cl-navbar .text-\[\#6EE7B7\] {
+  color: #00d230 !important;
+}
+
+[data-ui-theme="mozilla"] .cl-navbar-drawer {
+  background-color: #161616 !important;
+  border-top-color: #2f2f2f !important;
+}
+
+[data-ui-theme="mozilla"] header.bg-\[\#123024\],
+[data-ui-theme="mozilla"] section.bg-\[\#123024\] {
+  background-color: #161616 !important;
+  border-color: #161616 !important;
+  color: #ffffff !important;
+}
+
+[data-ui-theme="mozilla"] .bg-\[\#0B2118\] {
+  background-color: #161616 !important;
+  color: #ffffff !important;
+}
+
+[data-ui-theme="mozilla"] header.bg-\[\#123024\] .border-\[\#1E4A36\],
+[data-ui-theme="mozilla"] .bg-\[\#123024\] .border-\[\#1E4A36\] {
+  border-color: #4a4a4a !important;
+}
+
+[data-ui-theme="mozilla"] header.bg-\[\#123024\] .border-\[\#FAF8F3\],
+[data-ui-theme="mozilla"] .bg-\[\#123024\] .border-\[\#FAF8F3\] {
+  border-color: #ffffff !important;
+}
+
+[data-ui-theme="mozilla"] .bg-\[\#123024\] .border-\[\#6EE7B7\] {
+  border-color: #00d230 !important;
+}
+
+[data-ui-theme="mozilla"] .bg-\[\#FAF8F3\] {
+  background-color: var(--surface-card) !important;
+  border-color: var(--border-color) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-ui-theme="mozilla"] .bg-\[\#F2EFE7\] {
+  background-color: var(--surface-tint-orange) !important;
+  border-color: var(--border-color) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-ui-theme="mozilla"] .border-transparent {
+  border-color: transparent !important;
+}
+
+[data-ui-theme="mozilla"] .border-transparent.hover\:border-\[\#102B20\]:hover {
+  border-color: #161616 !important;
+}
+
+[data-ui-theme="mozilla"] .bg-\[\#FAF8F3\].hover\:bg-\[\#123024\]:hover {
+  background-color: #161616 !important;
+  color: #ffffff !important;
+}
+
+[data-ui-theme="mozilla"] .group:hover .group-hover\:text-\[\#FAF8F3\]\/80 {
+  color: rgba(255, 255, 255, 0.85) !important;
+}
+
+[data-ui-theme="mozilla"] .group:hover .group-hover\:text-\[\#6EE7B7\] {
+  color: #00d230 !important;
+}
+
+[data-ui-theme="mozilla"] .hover\:bg-\[\#EAE4D7\]:hover {
+  background-color: #f0e6db !important;
+  color: #161616 !important;
+}
+
+[data-ui-theme="mozilla"] .hover\:bg-\[\#F2EFE7\]:hover {
+  background-color: #fff1f8 !important;
+  color: #161616 !important;
+}
+
+[data-ui-theme="mozilla"] .border-\[\#102B20\],
+[data-ui-theme="mozilla"] .border-\[\#1E4A36\],
+[data-ui-theme="mozilla"] .border-\[\#285943\] {
+  border-color: var(--border-color) !important;
+}
+
+[data-ui-theme="mozilla"] .text-\[\#102B20\] {
+  color: var(--text-primary) !important;
+}
+
+[data-ui-theme="mozilla"] .text-\[\#1E4A36\] {
+  color: var(--text-muted) !important;
+}
+
+[data-ui-theme="mozilla"] .text-\[\#6EE7B7\] {
+  color: #007a1c !important;
+}
+
+[data-ui-theme="mozilla"] header .text-\[\#6EE7B7\],
+[data-ui-theme="mozilla"] .bg-\[\#123024\] .text-\[\#6EE7B7\],
+[data-ui-theme="mozilla"] .bg-\[\#0B2118\] .text-\[\#6EE7B7\] {
+  color: #00d230 !important;
+}
+
+[data-ui-theme="mozilla"] .bg-\[\#123024\] {
+  background-color: #161616 !important;
+  color: #ffffff !important;
+}
+
+[data-ui-theme="mozilla"] .bg-\[\#194231\],
+[data-ui-theme="mozilla"] .hover\:bg-\[\#194231\]:hover,
+[data-ui-theme="mozilla"] .hover\:bg-\[\#214A38\]:hover {
+  background-color: #262626 !important;
+}
+
+[data-ui-theme="mozilla"] button.bg-\[\#123024\] {
+  background-color: #161616 !important;
+  color: #ffffff !important;
+  border-color: #161616 !important;
+}
+
+[data-ui-theme="mozilla"] button.bg-\[\#0B2118\] {
+  background-color: #161616 !important;
+  color: #ffffff !important;
+}
+
+[data-ui-theme="mozilla"] button.bg-\[\#123024\]:hover,
+[data-ui-theme="mozilla"] button.bg-\[\#123024\]:hover *,
+[data-ui-theme="mozilla"] button.bg-\[\#0B2118\]:hover,
+[data-ui-theme="mozilla"] button.bg-\[\#0B2118\]:hover * {
+  background-color: #00d230 !important;
+  color: #161616 !important;
+}
+
+[data-ui-theme="mozilla"] button.bg-\[\#0B2118\]:hover {
+  border-color: #00d230 !important;
+}
+
+[data-ui-theme="mozilla"] .border-2 {
+  border-width: 1px !important;
 }

@@ -7,7 +7,13 @@ export async function runAnalysis(url) {
 
 export async function fetchPerformanceRecommendations(metrics) {
   const { data } = await api.post("/recommendations", { metrics });
-  return data?.ADVICE_PAYLOAD || [];
+  return {
+    suggestions: data?.ADVICE_PAYLOAD || [],
+    provider: data?.PROVIDER || null,
+    source: data?.source || null,
+    fallbackReason: data?.fallbackReason || null,
+    status: data?.RECOMMENDATION_ENGINE_STATUS || null,
+  };
 }
 
 export async function saveAiSuggestions(analysisId, suggestions) {
